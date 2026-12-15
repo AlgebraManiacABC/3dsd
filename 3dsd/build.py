@@ -74,8 +74,8 @@ def _run_full(working_dir: Path, jobs: int | None, keep_going: bool,
         _print("=== Split ===")
         run_split(config, progress=True)
 
-    # Ninja keeps build.ninja current as objects change (ninja.py); it is
-    # written here only when ninja could not know it is out of date.
+    # Ninja keeps build.ninja current as the settings change (ninja.py); it
+    # is written here only when ninja could not know it is out of date.
     if not manifest_is_current(config, roundtrip):
         _print("=== Ninja ===")
         generate_ninja(config, roundtrip)
@@ -93,12 +93,10 @@ def _run_full(working_dir: Path, jobs: int | None, keep_going: bool,
     if keep_going:
         cmd += ['-k', '0']
 
-    # build.ninja depends on every object, so ninja's first job is always to
-    # compile everything and regenerate it, then restart on the new graph.
-    # Newer ninja keeps the first pass's total across that restart, numbering
-    # the rest `[45/3629]`; two runs count each pass on its own.
-    if (run_ninja([*cmd, 'build.ninja'], quiet=True) != 0
-            or run_ninja([*cmd, *(targets or [])], quiet=True) != 0):
+    # build.ninja depends only on the settings, so when one has changed
+    # ninja regenerates it -- no compiling -- and restarts before any other
+    # step. One run covers both.
+    if run_ninja([*cmd, *(targets or [])], quiet=True) != 0:
         # The report is a ninja step after every compile and link, so a
         # failure leaves it as the last successful build wrote it.
         _print("Build failed; objdiff.json and progress were not updated.")
@@ -122,7 +120,7 @@ _ANSI = re.compile(r'\x1b\[[0-9;]*m')
 _WARN_TALLY = re.compile(r'^(?:\x1b\[[0-9;]*m)?\S.*: \d+ warnings?(?:\x1b\[0m)?$')
 
 
-#: Lines `quiet` drops: said once per run, and a build is two runs.
+#: Lines `quiet` drops: ninja's own chatter, which says nothing about the build.
 _CHATTER = re.compile(r'^ninja: (Entering directory|no work to do)')
 
 

@@ -76,10 +76,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_compile.add_argument('--cc', required=True, dest='cc_path')
     p_compile.add_argument('--flags', default='')
 
-    p_lb = sub.add_parser('link-base', help='Link the objdiff base ELF (internal)')
+    p_lb = sub.add_parser('link-base', help="Link one binary's objdiff base ELF (internal)")
+    p_lb.add_argument('dir', help='Project working directory')
+    p_lb.add_argument('--binary', required=True)
     p_lb.add_argument('--ld', required=True)
     p_lb.add_argument('--output', required=True)
-    p_lb.add_argument('--rsp', required=True)
 
     p_tgt = sub.add_parser('objdiff-target', help="Cut one binary's objdiff target (internal)")
     p_tgt.add_argument('dir', help='Project working directory')
@@ -90,7 +91,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_oj.add_argument('--output', required=True)
     p_oj.add_argument('--unit', nargs=3, action='append', default=[],
                       metavar=('NAME', 'TARGET', 'BASE'),
-                      help="One unit; BASE is '-' when there is none")
+                      help="One unit; BASE is '-', or an empty file, when there is none")
 
     p_rep = sub.add_parser('report', help='Save the objdiff-cli report (internal)')
     p_rep.add_argument('--tools', required=True, help="The project's tools/ directory")
@@ -154,8 +155,10 @@ def _run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-st
             )
             return 0 if returncode == 0 else 1
         case 'link-base':
-            from .objdiff import link_base
-            return link_base(Path(args.ld), Path(args.output), Path(args.rsp))
+            from .config import ProjectConfig
+            from .objdiff import link_selected_base
+            config = ProjectConfig.load(Path(args.dir), args.binary)
+            return link_selected_base(config, args.binary, Path(args.ld), Path(args.output))
         case 'objdiff-target':
             from .config import ProjectConfig
             from .objdiff import build_target
@@ -163,9 +166,10 @@ def _run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-st
             build_target(config, args.binary, config.out_dir / 'objdiff_base' / args.binary,
                          Path(args.output), config.get_decompiled_data(args.binary))
         case 'objdiff-json':
-            from .objdiff import write_objdiff_json
-            write_objdiff_json(Path(args.output), [(name, target, None if base == '-' else base)
-                                                   for name, target, base in args.unit])
+            from .objdiff import has_base, write_objdiff_json
+            write_objdiff_json(Path(args.output),
+                               [(name, target, base if base != '-' and has_base(Path(base))
+                                 else None) for name, target, base in args.unit])
         case 'report':
             from .objdiff import generate_report
             generate_report(Path(args.tools), Path(), Path(args.output))

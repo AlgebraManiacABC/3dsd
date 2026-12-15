@@ -429,12 +429,15 @@ data object it finds that the symbol CSV also names.
   literals and statics, which armcc refers to through their section, are
   matched by content instead. See `3dsd/reloc.py`.
 
-Ninja compiles every source exactly once, and `build.ninja` is itself rebuilt
-from the resulting objects: when any object changes, ninja reruns `3dsd ninja`
-to read which symbols each source now defines, then carries on with the new
-graph. Edits to headers recompile the sources that include them. Bare `ninja`
-works the same way, but it cannot see a source added or removed; `3dsd build`
-regenerates `build.ninja` for that, or run `python -m 3dsd ninja .`.
+Ninja compiles every source exactly once, with the flags `cc.yaml` gives it
+now. `build.ninja` depends only on the project's settings (`cc.yaml`, the
+symbol CSVs, the originals and 3dsd's own code): when one changes, ninja
+reruns `3dsd ninja`, which compiles nothing, and carries on with the new
+graph. Which sources the objdiff base links is decided when it is linked,
+from the symbols each object defines. Edits to headers recompile the sources
+that include them. Bare `ninja` works the same way, but it cannot see a
+source added or removed; `3dsd build` regenerates `build.ninja` for that, or
+run `python -m 3dsd ninja .`.
 
 See [docs/multi-function-sources.md](docs/multi-function-sources.md) for how
 the objdiff base ELF is assembled and why it needs its own linker script.

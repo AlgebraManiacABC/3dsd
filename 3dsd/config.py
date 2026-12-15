@@ -308,7 +308,8 @@ class ProjectConfig:  # pylint: disable=too-many-instance-attributes
 
         Cached because `get_source_map` and `get_decompiled_data` both want it
         and each object is worth parsing once per run. This never compiles:
-        ninja does, and regenerates build.ninja whenever an object changes. An
+        ninja does, and runs the steps that read objects (`link-base`,
+        `objdiff-target`) only once every object of the binary is built. An
         object not built yet, or whose compile failed, is simply absent.
         """
         cached = self._symbol_info.get(bin_name)

@@ -1,6 +1,7 @@
 """objdiff integration: target ELFs, objdiff.json, the base link and progress."""
 
 import bisect
+import contextlib
 import ctypes
 import itertools
 import json
@@ -17,7 +18,7 @@ from .ctrtype import CRO, CTRBinary
 from .datasplit import POOL_SEGMENT, pool_section, split_data_objects, split_sections_of
 from .elf import SectionHeaderType, write_target_elf
 from .reloc import BaseObject, RelocRecovery, read_base
-from .util import Symbol, listing, posix, sanitize, use_color, warn
+from .util import Symbol, listing, posix, sanitize, split_names, use_color, warn
 
 _ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
 _STD_OUTPUT_HANDLE = -11
@@ -233,7 +234,7 @@ def build_target(config: ProjectConfig, name: str,  # pylint: disable=too-many-a
     data = binary.data
     csv, marks = _place_markers(name, config.symbols.get(name, []),
                                 config.markers.get(name, []), len(data), binary.base_addr)
-    base = read_base(base_path.read_bytes()) if base_path.exists() else None
+    base = read_base(base_path.read_bytes()) if has_base(base_path) else None
     split = split_sections_of(base.names) if base is not None else {}
     raw = _route_data(csv, decompiled, split)
     syms = _keep_text_gaps(_skip_data_padding(_complete_symbols(raw, len(data))), csv)
@@ -499,7 +500,7 @@ def generate_objdiff(config: ProjectConfig):
             warn(f"no base ELF for {name}: the objdiff base link "
                  f"has not run or failed. Progress will read as 0%; run "
                  f"'ninja objdiff' and check the LINK_BASE output.")
-        base_path = _rel(base_elf, config.working_dir) if base_elf.exists() else None
+        base_path = _rel(base_elf, config.working_dir) if has_base(base_elf) else None
         units.append((name, posix(target_path), posix(base_path) if base_path else None))
     out_path = config.working_dir / 'objdiff.json'
     write_objdiff_json(out_path, units)
@@ -854,6 +855,71 @@ def _rel(path: Path, base: Path) -> Path:
         return path.relative_to(base)
     except ValueError:
         return path
+
+
+def has_base(path: Path) -> bool:
+    """Whether `path` holds a linked base.
+
+    A binary none of whose objects claims a symbol gets an empty file in
+    place of a base (`link_selected_base`), so ninja has an output to keep.
+    """
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def base_objects(config: ProjectConfig, bin_name: str) -> list[Path]:
+    """The objects the binary's base links, in the order it links them.
+
+    Each compiled source that claims at least one symbol, ordered by the
+    address of the first symbol it claims. A symbol has one owner, so no two
+    objects share a first symbol and the order is fixed.
+    """
+    source_map = config.get_source_map(bin_name)
+    names = split_names(config.symbols.get(bin_name, []), len(config.binaries[bin_name].data))
+    keys = dict.fromkeys(source_map[name][1] for name in names if name in source_map)
+    return [config.obj_path(bin_name, key) for key in keys]
+
+
+def link_selected_base(config: ProjectConfig, bin_name: str, ld: Path, output: Path) -> int:
+    """Choose the base's objects from what is compiled, link them, keep it if new.
+
+    build.ninja lists every object of the binary as an input of this step and
+    leaves the choice to it, so the graph never depends on an object
+    (ninja.py). The base is linked beside `output` and moved over it only
+    when its bytes differ: the rule has `restat`, so an unchanged base leaves
+    the target, objdiff.json and the report alone.
+
+    With nothing to link, `output` is left an empty file, which `has_base`
+    reads as no base.
+    """
+    objects = base_objects(config, bin_name)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if not objects:
+        if not output.exists() or output.stat().st_size:
+            output.write_bytes(b'')
+        return 0
+
+    rsp = output.with_name(output.name + '.rsp')
+    rsp.write_text(''.join(f'"{posix(o)}"\n' for o in objects))
+    # Staged under the binary's own name, so link_base's messages name it, in
+    # a directory of the binary's own: ninja links several binaries at once.
+    staged = output.parent / f'.{output.name}.new' / output.name
+    try:
+        status = link_base(ld, staged, rsp)
+        if status != 0:
+            output.unlink(missing_ok=True)
+            return status
+        if output.exists() and output.read_bytes() == staged.read_bytes():
+            staged.unlink()
+        else:
+            os.replace(staged, output)
+        return 0
+    finally:
+        staged.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            staged.parent.rmdir()
 
 
 def link_base(ld: Path, output: Path, rsp: Path) -> int:

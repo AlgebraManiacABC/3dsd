@@ -1,11 +1,17 @@
 """build.ninja generation.
 
-Every source gets a compile edge, and build.ninja is itself an output whose
-inputs are all of those objects: ninja brings its own manifest up to date
-before anything else, so it compiles whatever is stale, reruns `3dsd ninja`
-to read the symbols the objects define, and restarts on the new graph. Which
-source owns which symbol -- and so what the objdiff base links -- is decided
-from objects ninja built, and each source is compiled exactly once.
+The graph depends only on the project's settings -- cc.yaml, the symbol
+CSVs, the originals and 3dsd's own code -- never on a compiled object.
+build.ninja is an output of exactly those, so ninja regenerates it (a quick
+Python run, no compiling) before anything else whenever one changes, and
+every stale source then compiles once, with the current flags.
+
+Which objects the objdiff base links, and in what order, does depend on the
+symbols the objects define. That choice is made when `link-base` runs: its
+step takes every object of the binary and keeps those that claim a symbol
+(`objdiff.link_selected_base`). Were build.ninja to depend on the objects
+instead, a source that failed with its old flags would block the
+regeneration that would give it new ones.
 """
 
 import hashlib
@@ -14,7 +20,7 @@ from pathlib import Path
 
 from .config import SYMBOLS_DIR, ProjectConfig
 from .ctrtype import CTRBinary
-from .util import Symbol, posix, sanitize
+from .util import posix, split_names
 
 _PACKAGE_DIR = Path(__file__).parent
 _LINKER_LD = _PACKAGE_DIR / 'linker.ld'
@@ -50,10 +56,16 @@ _RULES = [
      ' --objcopy $objcopy'),
     '  description = CRO $out',
     '',
+    # The step picks its own objects, so the command names only the binary.
+    # The rspfile is not read; ninja hashes its content with the command, so
+    # a source added or removed relinks even when every object left is older
+    # than the base. restat: an unchanged base leaves the target and report
+    # alone.
     'rule link_base',
-    '  command = $tool link-base --ld $ld --output $out --rsp $out.rsp',
-    '  rspfile = $out.rsp',
+    '  command = $tool link-base . --binary $binary --ld $ld --output $out',
+    '  rspfile = $out.objects',
     '  rspfile_content = $in_newline',
+    '  restat = 1',
     '  description = LINK_BASE $out',
     '',
     'rule objdiff_target',
@@ -83,34 +95,6 @@ def _escape_all(paths: list[str]) -> str:
     return ' '.join(_escape_ninja(p) for p in paths)
 
 
-def _split_names(symbols: list[Symbol], bin_size: int):
-    """Yield the name of every split object, in address order.
-
-    Named symbols give their sanitized name; each unnamed stretch between
-    them is named after its address. Together they cover the binary end to
-    end, exactly as `split_binary` cuts it.
-    """
-    sym_dict = {sym.addr: sym for sym in symbols if sym.addr >= 0}
-    addrs = sorted(sym_dict)
-    cur_addr = 0
-    addr_idx = 0
-    while addr_idx < len(addrs) or cur_addr < bin_size:
-        if addr_idx >= len(addrs):
-            yield f'{cur_addr:08x}'
-            cur_addr = bin_size
-        elif cur_addr == addrs[addr_idx]:
-            sym = sym_dict[cur_addr]
-            next_addr = addrs[addr_idx + 1] if addr_idx + 1 < len(addrs) else bin_size
-            yield sanitize(sym.name)
-            cur_addr += min(sym.size, next_addr - cur_addr)
-            addr_idx += 1
-        elif cur_addr < addrs[addr_idx]:
-            yield f'{cur_addr:08x}'
-            cur_addr = addrs[addr_idx]
-        else:
-            raise RuntimeError(f"Address tracking error at {cur_addr:08x}")
-
-
 class _NinjaWriter:
     """Accumulates build.ninja lines and the targets the phony rules need."""
 
@@ -121,8 +105,8 @@ class _NinjaWriter:
         self.default_targets: list[str] = []
         self.compile_targets: list[str] = []
         self.base_elf_targets: list[str] = []
-        #: `(binary, target ELF, base ELF or None)` for objdiff.json.
-        self.units: list[tuple[str, str, str | None]] = []
+        #: `(binary, target ELF, base ELF)` for objdiff.json.
+        self.units: list[tuple[str, str, str]] = []
 
     def rel(self, p: Path) -> str:
         """Make a path relative to working_dir for the ninja file."""
@@ -134,6 +118,9 @@ class _NinjaWriter:
     def config_inputs(self) -> list[str]:
         """The project settings and pipeline code everything generated reads."""
         config = self.config
+        # The globs are expanded now, so a new CSV or module is tracked only
+        # from the next regeneration. Adding a module means editing one that
+        # imports it, which regenerates anyway.
         inputs = [config.working_dir / 'cc.yaml', *config.originals,
                   *(f for f in (config.working_dir / SYMBOLS_DIR).iterdir() if f.is_file()),
                   *sorted(_PACKAGE_DIR.glob('*.py'))]
@@ -158,41 +145,33 @@ class _NinjaWriter:
             self._compile(bin_name, src_path, src_key, build_o)
         self.compile_targets.extend(bin_objects)
 
-        # The base links each source that claims at least one symbol, in the
-        # order its first symbol appears in the binary.
-        source_map = config.get_source_map(bin_name)
-        names = list(_split_names(config.symbols.get(bin_name, []), len(binary.data)))
-        compiled_objects = list(dict.fromkeys(
-            self.rel(config.obj_path(bin_name, source_map[name][1]))
-            for name in names if name in source_map))
-
-        # The objdiff base ELF is the progress path: compiled objects only.
-        if compiled_objects:
-            base_elf = self.rel(config.out_dir / 'objdiff_base' / bin_name)
-            # base.ld decides which sections the base ends up with, so editing
-            # it has to relink. Without this the old base survives and pairs
-            # against sections the new script no longer emits -- a data section
-            # renamed here read as 0% matched until a full clean, with nothing
-            # to suggest the base was stale.
-            self.emit(f'build {_escape_ninja(base_elf)}: link_base '
-                      f'{_escape_all(compiled_objects)} | {_escape_ninja(_BASE_LD.as_posix())}',
-                      '')
-            self.base_elf_targets.append(base_elf)
-        else:
-            base_elf = None
+        # The objdiff base ELF is the progress path. The step reads every
+        # object and links those that claim a symbol, in the order of their
+        # first symbol; with none it leaves an empty file, read as no base.
+        # The CSVs and 3dsd's code decide that selection, and base.ld which
+        # sections the base ends up with, so editing any of them relinks.
+        # Without base.ld here the old base survives and pairs against
+        # sections the new script no longer emits -- a data section renamed
+        # there read as 0% matched until a full clean.
+        base_elf = self.rel(config.out_dir / 'objdiff_base' / bin_name)
+        self.emit(f'build {_escape_ninja(base_elf)}: link_base {_escape_all(bin_objects)}'
+                  f' | {_escape_all(self.config_inputs())} {_escape_ninja(self.rel(_BASE_LD))}',
+                  f'  binary = {_escape_ninja(bin_name)}',
+                  '')
+        self.base_elf_targets.append(base_elf)
 
         # The target ELF takes its relocations from the base and its data
         # symbols from every object (`get_decompiled_data`), not only those
         # the base links.
         target_elf = self.rel(config.out_dir / 'objdiff_target' / bin_name)
-        explicit = [base_elf] if base_elf else []
-        self.emit(f'build {_escape_ninja(target_elf)}: objdiff_target {_escape_all(explicit)}'
+        self.emit(f'build {_escape_ninja(target_elf)}: objdiff_target {_escape_ninja(base_elf)}'
                   f' | {_escape_all(bin_objects + self.config_inputs())}',
                   f'  binary = {_escape_ninja(bin_name)}',
                   '')
         self.units.append((bin_name, target_elf, base_elf))
 
         if self.roundtrip:
+            names = split_names(config.symbols.get(bin_name, []), len(binary.data))
             self._relink(bin_name, [self.rel(config.split_dir / bin_name / f'{name}.o')
                                     for name in names])
 
@@ -246,17 +225,19 @@ class _NinjaWriter:
         """objdiff.json and the progress report measured from it.
 
         Both are ninja outputs so a build with nothing changed skips them, and
-        their time shows in ninja's own log. objdiff.json's content is all in
-        its command line, which ninja rebuilds on when it changes.
+        their time shows in ninja's own log. objdiff.json lists every base;
+        whether one was linked or left empty is only known once it is, so it
+        depends on them and `objdiff-json` leaves out the empty ones.
         """
         if not self.units:
             return
         units = ' '.join(f'--unit {_escape_ninja(name)} {_escape_ninja(target)} '
-                         f'{_escape_ninja(base or "-")}' for name, target, base in self.units)
-        self.emit('build objdiff.json: objdiff_json',
+                         f'{_escape_ninja(base)}' for name, target, base in self.units)
+        bases = [b for _, _, b in self.units]
+        self.emit(f'build objdiff.json: objdiff_json | {_escape_all(bases)}',
                   f'  units = {units}',
                   '')
-        inputs = [t for _, t, _ in self.units] + [b for _, _, b in self.units if b]
+        inputs = [t for _, t, _ in self.units] + bases
         report = self.rel(self.config.out_dir / 'report.json')
         self.emit(f'build {_escape_ninja(report)}: report objdiff.json {_escape_all(inputs)}',
                   '')
@@ -264,10 +245,19 @@ class _NinjaWriter:
         self.default_targets.append(report)
 
     def regen(self, regen_args: str):
-        """build.ninja, rebuilt from every object and the project's settings."""
+        """build.ninja, rebuilt from the project's settings and nothing else.
+
+        No object is an input: ninja brings build.ninja up to date before
+        anything else, so one would make it compile with the old flags first
+        -- and a source those flags fail on could never get new ones.
+
+        Sources added or removed are not visible to ninja here; `3dsd build`
+        catches them with `manifest_is_current`. Source directories are left
+        out as inputs on purpose: an editor that saves by renaming changes
+        its directory's mtime on every save, and each would regenerate.
+        """
         inputs = [*self.config_inputs(), self.rel(_BASE_LD), self.rel(_LINKER_LD)]
-        self.emit(f'build build.ninja: regen {_escape_all(self.compile_targets)}'
-                  f' | {_escape_all(inputs)}',
+        self.emit(f'build build.ninja: regen | {_escape_all(inputs)}',
                   f'  regen_args = {regen_args}',
                   '')
 
@@ -286,13 +276,13 @@ def manifest_header(config: ProjectConfig, roundtrip: bool) -> str:
     """The line identifying what a build.ninja was generated for.
 
     `3dsd build` regenerates only when this differs: ninja keeps the manifest
-    current as objects change, but cannot see a source added or removed, a
-    different mode, or a manifest written by an older 3dsd.
+    current as the settings change, but cannot see a source added or
+    removed, a different mode, or a manifest written by an older 3dsd.
     """
     files = sorted(f'{b}/{config.src_key(b, s)}'
                    for b, srcs in config.sources.items() for s in srcs)
     digest = hashlib.sha1('\n'.join(files).encode()).hexdigest()[:16]
-    return (f'# 3dsd manifest v3 roundtrip={int(roundtrip)} '
+    return (f'# 3dsd manifest v4 roundtrip={int(roundtrip)} '
             f'binary={config.single_binary or "*"} sources={digest}')
 
 
@@ -316,8 +306,9 @@ def generate_ninja(config: ProjectConfig, roundtrip: bool = False):
     objdiff.json, and objdiff-cli's report on them (out/report.json). Nothing
     in the progress path needs the split.
 
-    Objects not compiled yet contribute no symbols; build.ninja depends on
-    them, so ninja compiles them and regenerates it before linking anything.
+    Nothing here reads a compiled object, so generating is quick and never
+    waits on a compile: which objects the base links is decided when it is
+    linked (`objdiff.link_selected_base`).
 
     `roundtrip` adds the byte-perfect rebuild on top: every split object
     linked back together, flattened (or rebuilt as a CRO), and hashed against
