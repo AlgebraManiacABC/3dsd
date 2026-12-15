@@ -1,6 +1,7 @@
 """objdiff integration: target ELFs, objdiff.json, the base link and progress."""
 
 import bisect
+import contextlib
 import ctypes
 import itertools
 import json
@@ -902,18 +903,23 @@ def link_selected_base(config: ProjectConfig, bin_name: str, ld: Path, output: P
 
     rsp = output.with_name(output.name + '.rsp')
     rsp.write_text(''.join(f'"{posix(o)}"\n' for o in objects))
-    # In a directory of its own so link_base's messages name the binary.
-    staged = output.parent / '.new' / output.name
-    status = link_base(ld, staged, rsp)
-    if status != 0:
-        output.unlink(missing_ok=True)
-        return status
-    if output.exists() and output.read_bytes() == staged.read_bytes():
-        staged.unlink()
-    else:
-        os.replace(staged, output)
-    staged.parent.rmdir()
-    return 0
+    # Staged under the binary's own name, so link_base's messages name it, in
+    # a directory of the binary's own: ninja links several binaries at once.
+    staged = output.parent / f'.{output.name}.new' / output.name
+    try:
+        status = link_base(ld, staged, rsp)
+        if status != 0:
+            output.unlink(missing_ok=True)
+            return status
+        if output.exists() and output.read_bytes() == staged.read_bytes():
+            staged.unlink()
+        else:
+            os.replace(staged, output)
+        return 0
+    finally:
+        staged.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            staged.parent.rmdir()
 
 
 def link_base(ld: Path, output: Path, rsp: Path) -> int:
