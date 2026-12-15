@@ -63,13 +63,12 @@ def _ninja_depfile(output: Path, armdep: str, cwd: Path) -> str:
     first `: ` (a drive letter's colon has no space after it) and re-escaped.
 
     Only files that exist are kept. Ninja treats a dependency it cannot find
-    as changed on every run, and every object is an input of build.ninja, so
-    one such path makes ninja regenerate build.ninja and recompile that
-    object forever. armcc run under wibo on Linux sees the filesystem as
-    drive Z: and names a header it found by an absolute path -- the
-    toolchain's own `<list>` and friends -- as `Z:\\deps\\...`. wibo maps
-    such a path back by dropping a `Z:` or `C:` drive, so that is done here
-    too; anything still missing is dropped with a warning.
+    as changed on every run, so one such path makes ninja recompile that
+    object, and relink the base, forever. armcc run under wibo on Linux sees
+    the filesystem as drive Z: and names a header it found by an absolute
+    path -- the toolchain's own `<list>` and friends -- as `Z:\\deps\\...`.
+    wibo maps such a path back by dropping a `Z:` or `C:` drive, so that is
+    done here too; anything still missing is dropped with a warning.
     """
     deps, missing = [], []
     for line in armdep.splitlines():

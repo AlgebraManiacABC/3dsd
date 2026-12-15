@@ -224,3 +224,31 @@ def sanitize(name: str) -> str:
 def posix(p: Path | str) -> str:
     """A path with forward slashes, as build.ninja and objdiff.json want."""
     return str(p).replace('\\', '/')
+
+
+def split_names(symbols: list[Symbol], bin_size: int):
+    """Yield the name of every split object, in address order.
+
+    Named symbols give their sanitized name; each unnamed stretch between
+    them is named after its address. Together they cover the binary end to
+    end, exactly as `split_binary` cuts it.
+    """
+    sym_dict = {sym.addr: sym for sym in symbols if sym.addr >= 0}
+    addrs = sorted(sym_dict)
+    cur_addr = 0
+    addr_idx = 0
+    while addr_idx < len(addrs) or cur_addr < bin_size:
+        if addr_idx >= len(addrs):
+            yield f'{cur_addr:08x}'
+            cur_addr = bin_size
+        elif cur_addr == addrs[addr_idx]:
+            sym = sym_dict[cur_addr]
+            next_addr = addrs[addr_idx + 1] if addr_idx + 1 < len(addrs) else bin_size
+            yield sanitize(sym.name)
+            cur_addr += min(sym.size, next_addr - cur_addr)
+            addr_idx += 1
+        elif cur_addr < addrs[addr_idx]:
+            yield f'{cur_addr:08x}'
+            cur_addr = addrs[addr_idx]
+        else:
+            raise RuntimeError(f"Address tracking error at {cur_addr:08x}")
