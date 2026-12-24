@@ -20,9 +20,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest='command', required=True)
 
+    def version_option(p: argparse.ArgumentParser):
+        p.add_argument('--version', metavar='ID',
+                       help='In a multi-version project: only versions/ID, not every version')
+
     def project_command(name: str, help_text: str, single_binary: bool = True):
         p = sub.add_parser(name, help=help_text)
-        p.add_argument('dir', help='Project working directory')
+        p.add_argument('dir', help='Project directory, or one version of it')
+        version_option(p)
         if single_binary:
             p.add_argument('--single-binary', metavar='NAME',
                            help='Operate on only this binary')
@@ -43,6 +48,7 @@ def _build_parser() -> argparse.ArgumentParser:
                          help='The project directory for a full build, or a directory or '
                               'source file inside it to build and measure only that; '
                               'further paths after it are built and measured with it')
+    version_option(p_build)
     p_build.add_argument('--symbol', metavar='NAME',
                          help='With a source file: measure only this symbol of it')
     p_build.add_argument('-j', '--jobs', type=int, default=None,
@@ -67,7 +73,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument('-n', '--dry-run', action='store_true',
                          help='List what would be removed without deleting')
 
-    project_command('progress', 'Report matching/in-progress function stats')
+    p_progress = project_command('progress', 'Report matching/in-progress function stats')
+    p_progress.add_argument('--compare', action='store_true',
+                            help='Also list shared symbols that match in one version '
+                                 'but not in another')
 
     # --- internal commands, run by the rules in build.ninja ---
     p_compile = sub.add_parser('compile', help='Compile source file (internal)')
@@ -75,6 +84,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_compile.add_argument('--output', required=True)
     p_compile.add_argument('--cc', required=True, dest='cc_path')
     p_compile.add_argument('--flags', default='')
+    p_compile.add_argument('--define', action='append', default=[])
 
     p_lb = sub.add_parser('link-base', help="Link one binary's objdiff base ELF (internal)")
     p_lb.add_argument('dir', help='Project working directory')
@@ -113,9 +123,51 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load(args: argparse.Namespace):
+def _on_projects(args: argparse.Namespace, action, needs_originals: bool = True) -> int:
+    """Run `action(folder)` on the project, or on each version it applies to.
+
+    Returns the exit code; an action fails by returning False.
+    """
+    from .versions import print_outcome, run_each, select
+    selection = select(Path(args.dir), args.version)
+    if selection is None:
+        return 1 if action(Path(args.dir)) is False else 0
+    ok = run_each(selection, lambda folder: action(folder) is not False, needs_originals)
+    if selection.every:
+        print_outcome(selection)
+    return 0 if ok else 1
+
+
+def _on_configs(args: argparse.Namespace, action) -> int:
+    """`_on_projects`, with each project loaded."""
     from .config import ProjectConfig
-    return ProjectConfig.load(Path(args.dir), args.single_binary)
+    return _on_projects(
+        args, lambda folder: action(ProjectConfig.load(folder, args.single_binary)))
+
+
+def _progress(args: argparse.Namespace) -> int:
+    from .config import ProjectConfig
+    from .objdiff import report_progress
+    from .versions import print_differences, print_summary, run_each, select
+    selection = select(Path(args.dir), args.version)
+    if args.compare and (selection is None or not selection.every):
+        raise PipelineError("--compare needs every version of a multi-version project.")
+    if selection is None:
+        report_progress(ProjectConfig.load(Path(args.dir), args.single_binary))
+        return 0
+    configs = {}
+
+    def report(folder: Path) -> bool:
+        config = configs[folder.name] = ProjectConfig.load(folder, args.single_binary)
+        report_progress(config)
+        return True
+
+    ok = run_each(selection, report)
+    if args.compare:
+        print_differences(selection, configs)
+    if selection.every:
+        print_summary(selection)
+    return 0 if ok else 1
 
 
 def _run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-statements
@@ -123,34 +175,36 @@ def _run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-st
     match args.command:
         case 'split':
             from .split import run_split
-            run_split(_load(args), not args.no_progress)
+            return _on_configs(args, lambda c: run_split(c, not args.no_progress))
         case 'ninja':
             from .ninja import generate_ninja
-            generate_ninja(_load(args), args.roundtrip)
+            return _on_configs(args, lambda c: generate_ninja(c, args.roundtrip))
         case 'objdiff':
             from .objdiff import generate_objdiff
-            generate_objdiff(_load(args))
+            return _on_configs(args, generate_objdiff)
         case 'build':
             from .build import run_build
             ok = run_build(Path(args.dir), args.jobs, args.keep_going,
-                           args.targets, args.roundtrip, args.symbol)
+                           args.targets, args.roundtrip, args.symbol, args.version)
             return 0 if ok else 1
         case 'check':
             from .check import run_check
-            return 0 if run_check(_load(args)) else 1
+            return _on_configs(args, run_check)
         case 'clean':
             from .clean import run_clean
-            return 0 if run_clean(Path(args.dir), args.targets, args.dry_run) else 1
+            return _on_projects(
+                args, lambda folder: run_clean(folder, args.targets, args.dry_run),
+                needs_originals=False)
         case 'progress':
-            from .objdiff import report_progress
-            report_progress(_load(args))
+            return _progress(args)
         case 'compile':
             from .compiler import compile_source
             returncode = compile_source(
                 source=Path(args.source),
                 output=Path(args.output),
                 cc=Path(args.cc_path),
-                flags=args.flags.split(',') if args.flags else [],
+                flags=[*(args.flags.split(',') if args.flags else []),
+                       *(f'-D{define}' for define in args.define)],
                 depfile=Path(args.output + '.d'),
             )
             return 0 if returncode == 0 else 1

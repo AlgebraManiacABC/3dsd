@@ -4,9 +4,10 @@ import hashlib
 import shutil
 from pathlib import Path
 
-from .config import SYMBOLS_DIR, ProjectConfig
+from .config import ProjectConfig
 from .ctrtype import CTRBinary
 from .elf import ELF
+from .layout import SYMBOLS_DIR
 from .util import Symbol, sanitize
 
 

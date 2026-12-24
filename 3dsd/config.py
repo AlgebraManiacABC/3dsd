@@ -1,4 +1,4 @@
-"""Project loading: binaries, symbols, sources, dependencies and cc.yaml."""
+"""Project loading: binaries, symbols, sources and compilers."""
 
 import contextlib
 import csv
@@ -8,10 +8,24 @@ import re
 import subprocess
 from pathlib import Path
 
-import yaml
-
 from .compiler import SymbolInfo, discover_symbols
 from .ctrtype import CRO, CTRBinary, ExHeader
+from .layout import (
+    CONFIG_FILE,
+    ORIG_DIR,
+    SYMBOLS_DIR,
+    config_file,
+    has_originals,
+    shared_root,
+)
+from .settings import (
+    DEP_PREFIX,
+    EXTERNAL_PREFIX,
+    SOURCE_DIR,
+    Dependency,
+    Settings,
+    SourceTree,
+)
 from .util import BinaryReader, PipelineError, Symbol, listing, sanitize, warn
 
 # Generated directory names, relative to the project working directory.
@@ -20,52 +34,7 @@ BUILD_DIR = 'build'
 SPLIT_DIR = 'split'
 LINK_DIR = 'link'
 OUT_DIR = 'out'
-SYMBOLS_DIR = 'symbols'
 INCLUDE_DIR = 'include'
-
-# Referenced dependencies live at deps/<name>, and their sources are keyed
-# under this prefix so they cannot collide with a path under src/<binary>/.
-DEPS_DIR = 'deps'
-DEP_PREFIX = '_deps'
-
-SOURCE_SUFFIXES = {'.c', '.cpp', '.s', '.S'}
-
-
-class Dependency:
-    """An external source tree referenced by the project, rooted at deps/<name>.
-
-    Nothing is assumed about the repository behind it -- no manifest, no
-    layout convention, no scanning. Which directories hold sources, which hold
-    headers, and how each file is compiled are all declared by the consuming
-    project in cc.yaml, which is what allows an arbitrary upstream repo to be
-    used unmodified.
-    """
-
-    def __init__(self, name: str, root: Path, source_dirs: list[str],
-                 include_dirs: list[str], cc_entry: dict):
-        self.name = name
-        self.root = root
-        self.source_dirs = source_dirs
-        self.include_dirs = include_dirs
-        self.cc_entry = cc_entry
-        self.revision: str | None = None
-
-    def src_key(self, path: Path) -> str:
-        """Key a file as `_deps/<name>/<path below the dependency root>`."""
-        return f'{DEP_PREFIX}/{self.name}/{path.relative_to(self.root).as_posix()}'
-
-    def rel_files(self) -> list[str]:
-        """Every compilable file under the declared source directories."""
-        found = []
-        for d in self.source_dirs:
-            base = self.root / d if d not in ('.', '') else self.root
-            if not base.is_dir():
-                raise PipelineError(
-                    f"Dependency '{self.name}': source directory '{d}' does not "
-                    f"exist under {self.root.as_posix()}")
-            found += [f.relative_to(self.root).as_posix()
-                      for f in base.rglob('*') if f.suffix in SOURCE_SUFFIXES]
-        return sorted(set(found))
 
 
 class ProjectConfig:  # pylint: disable=too-many-instance-attributes
@@ -79,8 +48,7 @@ class ProjectConfig:  # pylint: disable=too-many-instance-attributes
                  build_dir: Path, split_dir: Path, link_dir: Path,
                  out_dir: Path, tool_dir: Path,
                  symbols: dict[str, list[Symbol]],
-                 cc_info: dict, compilers: dict[str, str] | None = None,
-                 deps: dict[str, "Dependency"] | None = None):
+                 settings: Settings):
         self.working_dir = working_dir
         self.originals = originals
         self.exheader = exheader
@@ -95,9 +63,8 @@ class ProjectConfig:  # pylint: disable=too-many-instance-attributes
         # Mapping rows (`$a`/`$t`/`$d`) from the symbol CSVs, kept apart from
         # the symbols: they mark what kind of bytes follow, they name nothing.
         self.markers: dict[str, list[Symbol]] = {}
-        self.cc_info = cc_info
-        self.compilers = compilers or {}
-        self.deps = deps or {}
+        self.settings = settings
+        self.deps = settings.deps
         # The binary `--single-binary` narrowed the project to, if any.
         self.single_binary: str | None = None
         self._verified_ccs: set[str] = set()
@@ -105,8 +72,15 @@ class ProjectConfig:  # pylint: disable=too-many-instance-attributes
         self._symbol_info: dict[str, dict[str, dict[str, SymbolInfo]]] = {}
 
     @classmethod
-    def load(cls, working_dir: Path, single_binary: str | None = None) -> "ProjectConfig":
-        """Read the project at `working_dir`, optionally narrowed to one binary."""
+    def load(cls, working_dir: Path, single_binary: str | None = None,  # pylint: disable=too-many-locals
+             survey: bool = False) -> "ProjectConfig":
+        """Read the project at `working_dir`, optionally narrowed to one binary.
+
+        `working_dir` may be one version of a multi-version project, which then
+        supplies the shared settings, sources, headers, dependencies and tools.
+        With `survey`, a version whose originals are missing is loaded without
+        them: enough to see its names and sources, not to build it.
+        """
         # Anchor the project absolutely before deriving anything from it. Two
         # different relative bases otherwise collide: paths built here are
         # relative to the caller's cwd, but the compile runs with cwd set to
@@ -117,42 +91,75 @@ class ProjectConfig:  # pylint: disable=too-many-instance-attributes
         # confirmed. The ninja generator re-relativises for build.ninja, so
         # what lands in the build graph is unchanged.
         working_dir = working_dir.resolve()
-        orig_dir = working_dir / 'orig'
-        source_dir = working_dir / 'src'
+        shared = shared_root(working_dir)
+        orig_dir = working_dir / ORIG_DIR
         build_dir = working_dir / BUILD_DIR
         split_dir = working_dir / SPLIT_DIR
         link_dir = working_dir / LINK_DIR
         out_dir = working_dir / OUT_DIR
-        tool_dir = working_dir / 'tools'
+        tool_dir = (shared or working_dir) / 'tools'
         sym_dir = working_dir / SYMBOLS_DIR
-        cc_path = working_dir / 'cc.yaml'
 
-        _check_dirs(working_dir, orig_dir, tool_dir, sym_dir, cc_path)
+        originals, exh, binaries = [], None, {}
+        if not survey or has_originals(working_dir):
+            _check_dirs(working_dir, orig_dir, tool_dir, sym_dir, shared is not None)
+            if shared is not None and not has_originals(working_dir):
+                raise PipelineError(f"Version {working_dir.name} has no originals: "
+                                    f"{orig_dir} is empty.")
+            for d in [build_dir, split_dir, link_dir, out_dir]:
+                d.mkdir(parents=True, exist_ok=True)
+            originals = [f for f in orig_dir.rglob('*') if f.is_file()]
+            exh, binaries = _gather_binaries(orig_dir, single_binary)
 
-        for d in [build_dir, split_dir, link_dir, out_dir]:
-            d.mkdir(parents=True, exist_ok=True)
+        symbols, markers = _load_symbols(sym_dir, binaries, single_binary, shared is not None)
 
-        originals = [f for f in orig_dir.rglob('*') if f.is_file()]
-        exh, binaries = _gather_binaries(orig_dir, single_binary)
-        cc_info = yaml.safe_load(cc_path.read_text()) or {}
-        if not isinstance(cc_info, dict):
-            raise PipelineError(f"{cc_path.name} must be a mapping of settings.")
-        compilers = cc_info.pop('compilers', None) or {}
-        # Popped before _resolve_cc_info so `dependencies:` is never mistaken for
-        # a binary entry, exactly as `compilers:` is.
-        deps = _load_deps(cc_info.pop('dependencies', None), working_dir)
-        cc_info = _resolve_cc_info(cc_info, source_dir, deps)
-        sources = _gather_sources(source_dir, cc_info, single_binary)
-        _add_dep_sources(sources, cc_info, deps, binaries, single_binary)
-
-        symbols, markers = _load_symbols(sym_dir, binaries, single_binary)
+        # A version compiles the shared source of the binaries it has; without
+        # its originals, its symbol CSVs say which those are.
+        wanted = None if shared is None else set(binaries) or set(symbols)
+        settings = Settings.load([working_dir] if shared is None else [working_dir, shared])
+        tree = SourceTree(settings, wanted, single_binary)
+        settings.expand(tree)
+        sources = tree.sources()
+        _add_dep_sources(sources, settings, binaries, single_binary)
 
         config = cls(working_dir, originals, exh, binaries, sources,
-                     build_dir, split_dir, link_dir, out_dir, tool_dir, symbols,
-                     cc_info, compilers, deps)
+                     build_dir, split_dir, link_dir, out_dir, tool_dir, symbols, settings)
         config.markers = markers
         config.single_binary = single_binary
         return config
+
+    @property
+    def shared_dir(self) -> Path | None:
+        """The multi-version project this is a version of; None for a single project."""
+        folders = self.settings.folders
+        return folders[1] if len(folders) > 1 else None
+
+    @property
+    def version(self) -> str | None:
+        """This version's name, in a multi-version project."""
+        return self.working_dir.name if self.shared_dir else None
+
+    def is_shared(self, path: Path) -> bool:
+        """Whether a source is in the shared src/, compiled for every version."""
+        return self.shared_dir is not None and (self.shared_dir / SOURCE_DIR) in path.parents
+
+    def is_own(self, path: Path) -> bool:
+        """Whether a source is in a version's src/, compiled for it alone."""
+        return self.shared_dir is not None and (self.working_dir / SOURCE_DIR) in path.parents
+
+    def rel(self, path: Path) -> str:
+        """A path as commands run in the project folder name it.
+
+        Relative inside the project, and for a version, inside the project
+        that holds it (`../../src/...`); absolute anywhere else.
+        """
+        try:
+            return path.relative_to(self.working_dir).as_posix()
+        except ValueError:
+            pass
+        if self.shared_dir is not None and self.shared_dir in path.parents:
+            return Path(os.path.relpath(path, self.working_dir)).as_posix()
+        return path.as_posix()
 
     def src_key(self, binary_name: str, path: Path) -> str:
         """Identify a source by its path relative to `src/<binary>/`.
@@ -167,35 +174,26 @@ class ProjectConfig:  # pylint: disable=too-many-instance-attributes
                 return dep.src_key(path)
             except ValueError:
                 continue
-        try:
-            return path.relative_to(self.working_dir / 'src' / binary_name).as_posix()
-        except ValueError:
-            return path.name
+        for folder in self.settings.folders:
+            with contextlib.suppress(ValueError):
+                return path.relative_to(folder / SOURCE_DIR / binary_name).as_posix()
+        for folder in self.settings.folders:
+            with contextlib.suppress(ValueError):
+                below = path.relative_to(folder / SOURCE_DIR).as_posix()
+                return f'{EXTERNAL_PREFIX}/{below}'
+        return path.name
 
     def get_cc(self, binary_name: str, source_name: str) -> tuple[Path, list[str]]:
         """Return (compiler_path, flags) for a source, keyed by `src_key`.
 
-        Falls back to the bare file name so cc.yaml may name a file without
+        Falls back to the bare file name so config.yaml may name a file without
         spelling out the directory it sits in.
         """
-        dep = self._dependency_of(source_name)
-        if dep is not None:
-            # A dependency file is configured by its own cc.yaml section, keyed
-            # on the path below the dependency root.
-            rel = source_name[len(f'{DEP_PREFIX}/{dep.name}/'):]
-            entries = dep.cc_entry
-        else:
-            entries = self.cc_info.get(binary_name)
-            entries = entries if isinstance(entries, dict) else {}
-            rel = source_name
-
-        d = entries.get(rel) or entries.get(rel.rsplit('/', 1)[-1])
-        if not d:
-            d = self.cc_info.get('default')
+        d = self.settings.lookup(binary_name, source_name, self._dependency_of(source_name))
         if not d:
             raise PipelineError(f"No compiler config for {source_name} and no default!")
         cc_name = d['cc']
-        flags = list(d.get('flags', []))
+        flags = self._localize_includes(d.get('flags', []))
 
         # The project's own include/ is on the search path for every source,
         # ahead of any dependency or toolchain headers. A decomp keeps its
@@ -204,27 +202,20 @@ class ProjectConfig:  # pylint: disable=too-many-instance-attributes
         # which encodes a file's location in its contents and breaks the
         # moment the file moves. Project-relative, because both compile paths
         # run with the project as their working directory.
-        project_include = f'-I{INCLUDE_DIR}'
-        if (self.working_dir / INCLUDE_DIR).is_dir() and project_include not in flags:
-            flags.append(project_include)
+        # A version's own headers come before the shared ones.
+        for folder in self.settings.folders:
+            project_include = f'-I{self.rel(folder / INCLUDE_DIR)}'
+            if (folder / INCLUDE_DIR).is_dir() and project_include not in flags:
+                flags.append(project_include)
 
         # Every source built for this binary can include the headers of every
         # dependency the binary declares, so game code reaches its headers and
         # one dependency reaches another's.
-        for consumed in _binary_deps(self.cc_info, binary_name, self.deps):
-            for inc in consumed.include_dirs:
-                rel_inc = (consumed.root / inc).relative_to(self.working_dir)
-                flags.append(f'-I{rel_inc.as_posix()}')
+        for consumed in self.settings.binary_deps(binary_name):
+            flags += [f'-I{self.rel(consumed.root / inc)}' for inc in consumed.include_dirs]
 
-        if cc_name in self.compilers:
-            # A relative install path is relative to the project, not to
-            # wherever the command happened to be run from -- otherwise
-            # `compilers: {name: deps/armcc_4.1_1049}` only resolves when the
-            # shell is already sitting in the project directory.
-            install = Path(self.compilers[cc_name])
-            if not install.is_absolute():
-                install = self.working_dir / install
-            cc = _install_cc(cc_name, install, flags)
+        if cc_name in self.settings.compilers:
+            cc = _install_cc(cc_name, self.settings.compilers[cc_name], flags)
         elif (self.tool_dir / cc_name).is_dir():
             cc = _install_cc(cc_name, self.tool_dir / cc_name, flags)
         elif (found := _find_executable(self.tool_dir / cc_name)) is not None:
@@ -232,14 +223,37 @@ class ProjectConfig:  # pylint: disable=too-many-instance-attributes
         else:
             raise PipelineError(
                 f"Compiler '{cc_name}' not found in {self.tool_dir}.\n"
-                f"  Set its install directory in cc.yaml, e.g.:\n"
+                f"  Set its install directory in config.yaml, e.g.:\n"
                 f"  compilers:\n"
                 f"    {cc_name}: C:/path/to/armcc/4.1/b1049")
 
         self._verify_cc(cc_name, cc)
         return cc, flags
 
-    def _dependency_of(self, src_key: str) -> "Dependency | None":
+    def _localize_includes(self, flags: list[str]) -> list[str]:
+        """Look for each relative -I path in `flags` in the version, then the shared folder.
+
+        Commands run in the version's folder, but a setting may be written for
+        either place, and headers move from one to the other. A path neither
+        has is passed on as it is written.
+        """
+        if self.shared_dir is None:
+            return list(flags)
+        out = []
+        rest = iter(flags)
+        for flag in rest:
+            option, path = flag[:2], flag[2:]
+            if option not in ('-I', '-J'):
+                out.append(flag)
+                continue
+            path = path or next(rest, '')
+            found = [path] if (self.working_dir / path).is_dir() else []
+            if not Path(path).is_absolute() and (self.shared_dir / path).is_dir():
+                found.append(self.rel(self.shared_dir / path))
+            out += [f'{option}{p}' for p in found or [path]]
+        return out
+
+    def _dependency_of(self, src_key: str) -> Dependency | None:
         """The dependency a `_deps/<name>/...` key belongs to, if any."""
         if not src_key.startswith(f'{DEP_PREFIX}/'):
             return None
@@ -303,6 +317,16 @@ class ProjectConfig:  # pylint: disable=too-many-instance-attributes
                     found[sanitize(name)] = info.segment
         return found
 
+    def shared_symbols(self) -> list[tuple[Path, set[str]]]:
+        """`(source, names)` for each shared source this version has compiled."""
+        out = []
+        for bin_name, sources in self.sources.items():
+            shared = [p for p in sources if self.is_shared(p)]
+            found = self._discovered_symbols(bin_name) if shared else {}
+            out += [(p, {sanitize(n) for n in found.get(self.src_key(bin_name, p), ())})
+                    for p in shared]
+        return out
+
     def _discovered_symbols(self, bin_name: str) -> dict[str, dict[str, SymbolInfo]]:
         """`{src_key: {symbol: SymbolInfo}}` for every object already compiled.
 
@@ -351,13 +375,20 @@ class ProjectConfig:  # pylint: disable=too-many-instance-attributes
             # A dependency file contributing nothing is normal -- a game uses
             # a fraction of a shared library, and plenty of it compiles away
             # entirely behind #ifdefs. Only the project's own sources are
-            # worth warning about; dependencies get a summary instead.
+            # worth warning about; dependencies get a summary instead, as does
+            # source shared by versions, any of which may lack the function.
             if (not info and key in symbols_by_key
                     and sanitize(sources[key].stem) not in all_syms
-                    and not key.startswith(f'{DEP_PREFIX}/')):
+                    and not key.startswith(f'{DEP_PREFIX}/')
+                    and not self.is_shared(sources[key])):
                 warn(f"{key} defines no symbols.")
 
-        owner = _assign_owners(sources, discovered, vague_by_key, all_syms)
+        shared = {k for k, path in sources.items() if self.is_shared(path)}
+        owner = _assign_owners(sources, discovered, vague_by_key, all_syms, shared)
+        if shared:
+            names = {s for k in shared for s in discovered[k]}
+            print(f"  shared: {len(names & all_syms):,} of {len(names):,} symbols "
+                  f"are in {SYMBOLS_DIR}/{bin_name}.csv")
         vendored = sorted(k for k in sources if k.startswith(f'{DEP_PREFIX}/'))
         self._report_deps(bin_name, vendored, discovered, owner)
         return {sym: (sources[key], key) for sym, key in owner.items()}
@@ -385,7 +416,8 @@ class ProjectConfig:  # pylint: disable=too-many-instance-attributes
 
 
 def _assign_owners(sources: dict[str, Path], discovered: dict[str, list[str]],
-                   vague_by_key: dict[str, set[str]], all_syms: set[str]) -> dict[str, str]:
+                   vague_by_key: dict[str, set[str]], all_syms: set[str],
+                   shared: set[str]) -> dict[str, str]:
     """Decide which source owns each symbol: `{symbol: src_key}`.
 
     A file named after a symbol owns it, even if another translation unit
@@ -396,7 +428,9 @@ def _assign_owners(sources: dict[str, Path], discovered: dict[str, list[str]],
     The project's own sources go first in both passes: a vendored file must
     never take a symbol away from the file the project wrote for it. Sort
     order cannot express this -- '_' falls between the upper and lower case
-    letters -- so the two origins are partitioned explicitly.
+    letters -- so the two origins are partitioned explicitly. In the same way
+    a version's own files go before the `shared` ones, and a binary's own
+    before those it claims with `external:`.
     """
     owner: dict[str, str] = {}
     folded: list[str] = []
@@ -421,9 +455,10 @@ def _assign_owners(sources: dict[str, Path], discovered: dict[str, list[str]],
         warn(f"{sym} is defined by both {owner[sym]} "
              f"and {key}; keeping {owner[sym]}.")
 
-    own = sorted(k for k in sources if not k.startswith(f'{DEP_PREFIX}/'))
-    vendored = sorted(k for k in sources if k.startswith(f'{DEP_PREFIX}/'))
-    for group in (own, vendored):
+    ordered = sorted(sources, key=lambda k: (k.startswith(f'{EXTERNAL_PREFIX}/'), k))
+    vendored = [k for k in ordered if k.startswith(f'{DEP_PREFIX}/')]
+    own = [k for k in ordered if not k.startswith(f'{DEP_PREFIX}/')]
+    for group in ([k for k in own if k not in shared], [k for k in own if k in shared], vendored):
         for key in group:
             claim(sanitize(sources[key].stem), key)
         for key in group:
@@ -436,7 +471,31 @@ def _assign_owners(sources: dict[str, Path], discovered: dict[str, list[str]],
     return owner
 
 
-def _check_unique_names(sym_path: Path, symbols: list[Symbol]) -> None:
+#: An address in a symbol name, as a disassembler writes it: `FUN_001288e8`.
+#: Exactly eight digits are taken, so a mangled `_Z12FUN_001288e8b` works too.
+_NAME_ADDR = re.compile(r'_([0-9A-Fa-f]{8})')
+
+
+def named_addresses(name: str) -> set[int]:
+    """Every address an auto-generated name could have been made from."""
+    return {int(digits, 16) for digits in _NAME_ADDR.findall(name)}
+
+
+def _suggest_renames(clashes: list[list[Symbol]]) -> list[str]:
+    """What to do when a version names a function after shared source's
+    `FUN_001288e8` while its own unidentified function there has that name."""
+    lines = []
+    for group in clashes:
+        home = [s for s in group if s.addr in named_addresses(s.name)]
+        moved = [s for s in group if s not in home and named_addresses(s.name)]
+        if home and moved:
+            lines.append(f"    {home[0].name}: if the one at {moved[0].addr:08x} is the shared "
+                         f"source's, rename the unidentified one at {home[0].addr:08x}")
+    return ["  Auto-generated names used for a function at another address:",
+            *lines[:10]] if lines else []
+
+
+def _check_unique_names(sym_path: Path, symbols: list[Symbol], in_version: bool) -> None:
     """Reject a symbol CSV that names two symbols the same.
 
     A name is a symbol's identity throughout the pipeline: it becomes the split
@@ -474,6 +533,8 @@ def _check_unique_names(sym_path: Path, symbols: list[Symbol]) -> None:
         lines.append(f"    {len(group):6,}x  {shown}   (e.g. {addrs})")
     if len(clashes) > 10:
         lines.append(f"    ... and {len(clashes) - 10:,} more")
+    if in_version:
+        lines += _suggest_renames(clashes)
     lines += [
         "  Fix this in the export. Give them the names the compiler emits --",
         "  RTTI vtables and typeinfo mangle as _ZTV<class> / _ZTI<class> -- or",
@@ -514,91 +575,6 @@ def _apply_exheader_segments(sym_path: Path, symbols: list[Symbol],
              f"with the exheader; using the exheader:", listing(changed, '    ', 10))
 
 
-def _load_deps(dep_info: dict | None, working_dir: Path) -> dict[str, Dependency]:
-    """Build the Dependency objects declared under cc.yaml's `dependencies:` key."""
-    deps: dict[str, Dependency] = {}
-    for name, entry in (dep_info or {}).items():
-        if not isinstance(entry, dict):
-            raise PipelineError(
-                f"Dependency '{name}' in cc.yaml must be a mapping, not "
-                f"{type(entry).__name__}.")
-
-        root = working_dir / DEPS_DIR / name
-        if not root.is_dir():
-            raise PipelineError(
-                f"Dependency '{name}' is declared in cc.yaml but "
-                f"{root.as_posix()} does not exist.\n"
-                f"  If it is a git submodule, initialise it:\n"
-                f"    git submodule update --init {DEPS_DIR}/{name}")
-        # Dotfiles do not count: a directory kept in git by a lone .gitkeep,
-        # with the real contents ignored or not yet checked out, is empty for
-        # every purpose that matters here.
-        if not any(p for p in root.iterdir() if not p.name.startswith('.')):
-            raise PipelineError(
-                f"Dependency '{name}' at {root.as_posix()} is empty -- this is "
-                f"usually an uninitialised submodule.\n"
-                f"  Populate it with:\n"
-                f"    git submodule update --init {DEPS_DIR}/{name}")
-        # Flags reach the compile rule comma-joined and are split back on ','
-        # (ninja.py / __main__.py), so a comma in an -I path would silently
-        # tear the command line in half.
-        if ',' in root.as_posix():
-            raise PipelineError(
-                f"Dependency '{name}': the path {root.as_posix()} contains a "
-                f"comma, which cannot be passed through the compile rule's "
-                f"flag list. Rename the directory.")
-
-        if 'sources' not in entry:
-            raise PipelineError(
-                f"Dependency '{name}' must declare `sources:` -- a list of "
-                f"directories under {DEPS_DIR}/{name} to compile (use [] for a "
-                f"headers-only reference). Nothing is inferred from the "
-                f"dependency's own layout.")
-        source_dirs = list(entry.pop('sources') or [])
-        include_dirs = list(entry.pop('include', None) or [])
-        for d in include_dirs:
-            if not (root / d).is_dir():
-                raise PipelineError(
-                    f"Dependency '{name}': include directory '{d}' does not exist "
-                    f"under {root.as_posix()}")
-
-        dep = Dependency(name, root, source_dirs, include_dirs, entry)
-        dep.revision = _git_revision(root)
-        deps[name] = dep
-    return deps
-
-
-def _git_revision(root: Path) -> str | None:
-    """Short HEAD of a checkout, or None. Read-only and best-effort."""
-    try:
-        r = subprocess.run(['git', '-C', str(root), 'rev-parse', '--short', 'HEAD'],
-                           capture_output=True, text=True, timeout=10, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if r.returncode != 0:
-        return None
-    return r.stdout.strip() or None
-
-
-def _binary_deps(cc_info: dict, bin_name: str,
-                 deps: dict[str, Dependency]) -> list[Dependency]:
-    """The dependencies a binary declares it consumes, in declaration order."""
-    entry = cc_info.get(bin_name)
-    if not isinstance(entry, dict):
-        return []
-    names = entry.get('dependencies') or []
-    if isinstance(names, str):
-        names = [names]
-    out = []
-    for n in names:
-        if n not in deps:
-            raise PipelineError(
-                f"Binary '{bin_name}' lists dependency '{n}', which is not "
-                f"declared under cc.yaml's `dependencies:` key.")
-        out.append(deps[n])
-    return out
-
-
 def _find_executable(path: Path) -> Path | None:
     """Locate an executable given its extensionless path.
 
@@ -613,7 +589,7 @@ def _find_executable(path: Path) -> Path | None:
     under wibo or wine: picking the .exe there hands subprocess a PE and
     fails with "Exec format error". Every compiler lookup goes through here
     -- an install root's bin/armcc as much as a bare name in tools/ -- so
-    one rule covers all three forms cc.yaml accepts.
+    one rule covers all three forms config.yaml accepts.
     """
     exe = path.with_name(path.name + '.exe')
     order = (exe, path) if os.name == 'nt' else (path, exe)
@@ -634,7 +610,7 @@ def _install_cc(cc_name: str, install: Path, flags: list[str]) -> Path:
 
 
 def _check_dirs(working_dir: Path, orig_dir: Path, tool_dir: Path,
-                sym_dir: Path, cc_path: Path):
+                sym_dir: Path, in_version: bool):
     """Fail with one message listing every required input that is missing."""
     missing = []
     if not orig_dir.exists():
@@ -648,8 +624,9 @@ def _check_dirs(working_dir: Path, orig_dir: Path, tool_dir: Path,
             missing.append('tool "objcopy"')
     if not sym_dir.exists():
         missing.append('directory "symbols"')
-    if not cc_path.exists():
-        missing.append('compiler configuration "cc.yaml"')
+    # A version may leave every setting to the shared configuration.
+    if not in_version and config_file(working_dir) is None:
+        missing.append(f'compiler configuration "{CONFIG_FILE}"')
     if missing:
         msg = f"Pipeline incomplete for {working_dir}!"
         msg += "".join(f"\n  Missing {m}" for m in missing)
@@ -680,8 +657,8 @@ def _gather_binaries(path: Path, module: str | None = None
     return exh, binaries
 
 
-def _load_symbols(sym_dir: Path, binaries: dict[str, CTRBinary], single_binary: str | None
-                  ) -> tuple[dict[str, list[Symbol]], dict[str, list[Symbol]]]:
+def _load_symbols(sym_dir: Path, binaries: dict[str, CTRBinary], single_binary: str | None,
+                  in_version: bool) -> tuple[dict[str, list[Symbol]], dict[str, list[Symbol]]]:
     """`(symbols, markers)` per binary from `symbols/`, addresses made relative."""
     symbols: dict[str, list[Symbol]] = {}
     markers: dict[str, list[Symbol]] = {}
@@ -696,7 +673,7 @@ def _load_symbols(sym_dir: Path, binaries: dict[str, CTRBinary], single_binary: 
         bin_name = f.stem
         # Before the addresses go relative, so the reports quote the same
         # addresses the CSV does.
-        _check_unique_names(f, sym_list)
+        _check_unique_names(f, sym_list, in_version)
         if bin_name in binaries and binaries[bin_name].exheader:
             _apply_exheader_segments(f, sym_list, binaries[bin_name])
         if bin_name in binaries:
@@ -733,34 +710,7 @@ def _gather_symbols(sym_path: Path) -> list[Symbol]:
     return symbols
 
 
-def _gather_sources(src_path: Path, cc_info: dict,
-                    module: str | None = None) -> dict[str, list[Path]]:
-    """Every compilable, non-ignored file under src/<binary>/, per binary."""
-    if not src_path.exists():
-        return {}
-    objects = {}
-    for sub_dir in src_path.iterdir():
-        if not sub_dir.is_dir() or (module and sub_dir.name != module):
-            continue
-        d_info = cc_info.get(sub_dir.name) if isinstance(cc_info.get(sub_dir.name), dict) else None
-        ignored = set()
-        if d_info:
-            for pat in d_info.get('ignored', []):
-                ignored.update(sub_dir.rglob(pat))
-        if (sub_dir / DEP_PREFIX).exists():
-            raise PipelineError(
-                f"{sub_dir.as_posix()}/{DEP_PREFIX} is reserved: referenced "
-                f"dependency sources are keyed under '{DEP_PREFIX}/'. Rename it.")
-
-        objects[sub_dir.name] = [
-            p for p in sub_dir.rglob('*')
-            if p.suffix in SOURCE_SUFFIXES and p not in ignored
-        ]
-    return objects
-
-
-def _add_dep_sources(sources: dict[str, list[Path]], cc_info: dict,
-                     deps: dict[str, Dependency], binaries: dict,
+def _add_dep_sources(sources: dict[str, list[Path]], settings: Settings, binaries: dict,
                      module: str | None = None):
     """Add each binary's declared dependencies to its source list, in place.
 
@@ -770,90 +720,9 @@ def _add_dep_sources(sources: dict[str, list[Path]], cc_info: dict,
     for bin_name in binaries:
         if module and bin_name != module:
             continue
-        for dep in _binary_deps(cc_info, bin_name, deps):
+        for dep in settings.binary_deps(bin_name):
             ignored = set()
             for pat in dep.cc_entry.get('ignored', []):
                 ignored.update(f for f in dep.rel_files() if fnmatch.fnmatch(f, pat))
             files = [dep.root / f for f in dep.rel_files() if f not in ignored]
             sources.setdefault(bin_name, []).extend(files)
-
-
-# Keys inside a binary or dependency entry that configure the entry itself
-# rather than naming a source file.
-_ENTRY_KEYWORDS = {'ignored', 'dependencies'}
-
-
-def _resolve_cc_info(cc_info: dict, src_dir: Path,
-                     deps: dict[str, Dependency] | None = None) -> dict:
-    """Resolve preset definitions and wildcard patterns in cc.yaml.
-
-    Dependency entries are expanded by the same code as binary entries, so a
-    dependency supports `presets:`, `ignored:`, wildcards and per-file settings
-    with no separate configuration vocabulary -- the only difference is that
-    its paths are relative to the dependency root instead of src/<binary>/.
-    """
-    preset_defs = cc_info.pop('presets', {})
-
-    for binary_name, binary_dict in cc_info.items():
-        if binary_name == 'default' or not isinstance(binary_dict, dict):
-            continue
-        binary_src_dir = src_dir / binary_name
-
-        def _files(d=binary_src_dir):
-            if not d.is_dir():
-                return []
-            return [f.relative_to(d).as_posix() for f in d.rglob('*') if f.is_file()]
-
-        _expand_entry(binary_name, binary_dict, preset_defs, _files)
-
-    for dep in (deps or {}).values():
-        _expand_entry(dep.name, dep.cc_entry, preset_defs, dep.rel_files)
-
-    return cc_info
-
-
-def _expand_entry(name: str, entry: dict, preset_defs: dict, files_fn):
-    """Turn an entry's presets and wildcards into concrete per-file configs.
-
-    `files_fn` is called only when there is something to expand, so an entry
-    with no presets or globs never walks the filesystem.
-    """
-    file_presets = entry.pop('presets', None)
-    ignored_patterns = entry.get('ignored')
-
-    wildcard_keys = [
-        k for k in entry
-        if k not in _ENTRY_KEYWORDS and any(c in k for c in '*?[')
-    ]
-    if not file_presets and not wildcard_keys:
-        return
-
-    src_files = files_fn()
-
-    ignored: set[str] = set()
-    if ignored_patterns:
-        for pat in ignored_patterns:
-            ignored.update(f for f in src_files if fnmatch.fnmatch(f, pat))
-
-    expansions: list[tuple[str, dict]] = []
-    if file_presets:
-        for preset_name, file_list in file_presets.items():
-            preset = preset_defs.get(preset_name)
-            if not preset:
-                raise ValueError(f"Preset '{preset_name}' in '{name}' not defined!")
-            for pattern in file_list:
-                expansions.append((pattern, preset))
-    for pattern in wildcard_keys:
-        expansions.append((pattern, entry.pop(pattern)))
-
-    for pattern, config in expansions:
-        is_glob = any(c in pattern for c in '*?[')
-        if is_glob:
-            for match in src_files:
-                # Keyed on the path relative to the entry's root, so two
-                # same-named files in different folders stay distinct.
-                if (fnmatch.fnmatch(match, pattern) and match not in ignored
-                        and match not in entry):
-                    entry[match] = config
-        elif pattern not in entry and pattern not in ignored:
-            entry[pattern] = config

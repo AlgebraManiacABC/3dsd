@@ -30,33 +30,30 @@ from pathlib import Path
 from .compiler import compile_capture, describe, discover_symbols
 from .config import ProjectConfig
 from .objdiff import build_target, link_base, report_progress, write_objdiff_json
+from .overlap import yield_to_version
 from .util import PipelineError, posix, sanitize
 
 PARTIAL_DIR = 'partial'
 
 
-def is_project_root(path: Path) -> bool:
-    """Whether `path` is a 3dsd project: a cc.yaml beside a symbols/ directory."""
-    return (path / 'cc.yaml').is_file() and (path / 'symbols').is_dir()
+def run_partial(root: Path, scopes: list[Path],  # pylint: disable=too-many-locals
+                jobs: int | None, symbol: str | None, optional: bool = False) -> bool | None:
+    """Compile, link, cut and report on the sources under any of `scopes`.
 
-
-def find_project_root(path: Path) -> Path | None:
-    """The project `path` is or lies in: itself, or the nearest one above it."""
-    path = path.resolve()
-    start = path if path.is_dir() else path.parent
-    for candidate in (start, *start.parents):
-        if is_project_root(candidate):
-            return candidate
-    return None
-
-
-def run_partial(root: Path, scopes: list[Path], jobs: int | None, symbol: str | None) -> bool:
-    """Compile, link, cut and report on the sources under any of `scopes`."""
+    With `optional`, returns None when the project uses none of them or does
+    not define `symbol`, instead of failing: one version of several may not.
+    """
     config = ProjectConfig.load(root)
     selected = [(bin_name, src) for bin_name, sources in config.sources.items()
                 for src in sources if any(_within(src, scope) for scope in scopes)]
     if not selected:
-        raise PipelineError("No compilable source under " + ", ".join(map(str, scopes)) + ".")
+        message = "No compilable source under " + ", ".join(map(str, scopes))
+        if config.version:
+            message += f" is used by version {config.version}"
+        if optional:
+            _print(f"  {message}.")
+            return None
+        raise PipelineError(message + ".")
 
     _print(f"=== Compile ({len(selected)} file{'s' if len(selected) != 1 else ''}) ===")
     objects, failed = _compile(config, selected, jobs)
@@ -64,7 +61,8 @@ def run_partial(root: Path, scopes: list[Path], jobs: int | None, symbol: str | 
     # compile would drop the failed file's symbols from the totals, and the
     # report would show a smaller denominator as if it were the real one.
     if failed:
-        _print(f"Build failed: {failed} file{'s' if failed != 1 else ''} did not compile; "
+        what = f"Build of {config.version}" if config.version else "Build"
+        _print(f"{what} failed: {failed} file{'s' if failed != 1 else ''} did not compile; "
                f"no progress reported.")
         return False
 
@@ -74,20 +72,25 @@ def run_partial(root: Path, scopes: list[Path], jobs: int | None, symbol: str | 
         if not objs:
             continue
         defined: dict[str, str] = {}
-        for obj in objs:
+        for obj, _ in objs:
             defined.update({name: info.segment
                             for name, info in discover_symbols(obj).items()})
         scope_names = set(defined)
         if symbol is not None:
             if symbol not in defined:
-                raise PipelineError(_missing_symbol(symbol, scopes, sorted(defined)))
+                message = _missing_symbol(symbol, scopes, sorted(defined))
+                if optional:
+                    _print(f"  {message}")
+                    return None
+                raise PipelineError(message)
             scope_names = {symbol}
         decompiled = {sanitize(n): seg for n, seg in defined.items() if seg != '.text'}
 
         _print(f"=== Link ({bin_name}) ===")
+        linked = yield_to_version(config, objs, out_dir / f'{bin_name}.weak')
         rsp = out_dir / f'{bin_name}.rsp'
         rsp.parent.mkdir(parents=True, exist_ok=True)
-        rsp.write_text('\n'.join(f'"{posix(o)}"' for o in objs) + '\n')
+        rsp.write_text('\n'.join(f'"{posix(o)}"' for o in linked) + '\n')
         base = out_dir / 'base' / bin_name
         if link_base(config.ld_path(), base, rsp) != 0:
             _print(f"  The base link for {bin_name} failed; nothing to compare.")
@@ -113,21 +116,22 @@ def _within(path: Path, scope: Path) -> bool:
 
 
 def _compile(config: ProjectConfig, selected: list[tuple[str, Path]],
-             jobs: int | None) -> tuple[dict[str, list[Path]], int]:
+             jobs: int | None) -> tuple[dict[str, list[tuple[Path, Path]]], int]:
     """Compile each selected source, printing all the compiler said about it.
 
-    Returns `{binary: [object]}` for those that compiled, and how many failed;
+    Returns `{binary: [(object, source)]}` for those that compiled, and how many failed;
     a failed compile leaves no object.
     """
     def one(bin_name: str, src: Path):
         key = config.src_key(bin_name, src)
         cc_path, flags = config.get_cc(bin_name, key)
         obj = config.obj_path(bin_name, key)
-        rel = src.resolve().relative_to(config.working_dir)
+        rel = Path(config.rel(src.resolve()))
+        flags = [*flags, *config.settings.define_flags]
         returncode, text = compile_capture(rel, obj, cc_path, flags, config.working_dir)
-        return bin_name, obj, returncode, describe(rel, text, returncode)
+        return bin_name, (obj, src), returncode, describe(rel, text, returncode)
 
-    objects: dict[str, list[Path]] = {}
+    objects: dict[str, list[tuple[Path, Path]]] = {}
     failed = 0
     workers = jobs or min(32, (os.cpu_count() or 4) * 2)
     with ThreadPoolExecutor(max_workers=workers) as pool:

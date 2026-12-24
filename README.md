@@ -14,7 +14,7 @@ ALL work done in Claude Code using Opus 4.6 and Fable 5 models.
 
 - Python 3.10+ with `pip install pyyaml ninja`
 - The ARM compiler (armcc) the game was built with — **not bundled**; point
-  `cc.yaml` at your install (see below)
+  `config.yaml` at your install (see below)
 - GNU `ld` and `objcopy` for ARM in the project's `tools/` directory
   (binutils 2.36+ preferred: `ld --force-group-allocation` tidies up the
   objdiff base ELF, and is skipped when unsupported)
@@ -33,8 +33,11 @@ myproject/
 ├── include/        optional; added as -Iinclude to every source
 ├── deps/           referenced external source trees, one directory each
 ├── tools/          ld, objcopy (optionally objdiff-cli, armcc installs)
-└── cc.yaml         compiler configuration
+└── config.yaml     compiler configuration (`cc.yaml`, its old name, still works)
 ```
+
+A game released in several versions can be built from one shared source tree:
+see [Several versions of a game](#several-versions-of-a-game).
 
 Everything else is generated and safe to delete (see `clean` below):
 
@@ -138,7 +141,7 @@ The pipeline needs two things in addition to your sources and symbols:
    original binary (different builds produce different code). Each compiler
    install is a directory containing `bin/armcc` and `include/`.
 
-   Point `cc.yaml` at your install(s) in one of two ways:
+   Point `config.yaml` at your install(s) in one of two ways:
 
    - **Named in `compilers:`** (recommended) — map a version-tagged name to
      the install root. The name format `armcc_<version>_<build>` is verified
@@ -153,7 +156,7 @@ The pipeline needs two things in addition to your sources and symbols:
 
      A relative path is resolved against the project directory, not the
      directory the command is run from, so vendoring a toolchain under `deps/`
-     keeps `cc.yaml` free of machine-specific absolute paths.
+     keeps `config.yaml` free of machine-specific absolute paths.
 
    - **Placed in `tools/`** — drop the install directory (or a symlink) in
      `tools/` and reference it by directory name:
@@ -166,7 +169,7 @@ The pipeline needs two things in addition to your sources and symbols:
    The compiler's own `include/` directory is appended to the flags
    automatically (`-I<install>/include`).
 
-## cc.yaml
+## config.yaml
 
 ```yaml
 compilers:
@@ -198,7 +201,7 @@ the same either way. Use it or not to match how the game was built.
 3DS games share libraries — `nw4c`, `nnsdk`, zlib, libpng — and some of them
 are decompilation projects in their own right. Rather than copying that code
 into `src/`, point at it: put it under `deps/<name>` (a git submodule is the
-natural way, and pins a revision for free) and describe it in `cc.yaml`.
+natural way, and pins a revision for free) and describe it in `config.yaml`.
 
 Nothing is assumed about the dependency's own layout. It is treated as an
 inert directory of files, and *everything* about how to build it is declared by
@@ -244,7 +247,7 @@ relative to the dependency root instead of `src/<binary>/`.
 A headers-only entry is also the way to give a bare `tools/` compiler its
 standard headers. armcc does not locate its own `include` directory — the
 `-I` is what makes `<string.h>` resolve — and the pipeline can only add it
-automatically when cc.yaml names an install root under `compilers:`, or when
+automatically when config.yaml names an install root under `compilers:`, or when
 `tools/<name>` is a directory. When the compiler is a lone executable in
 `tools/`, point a dependency at its headers instead:
 
@@ -282,17 +285,126 @@ than compiling on and failing later with `cannot open source input file
 The pipeline never runs git commands that write. If `deps/<name>` is missing or
 empty — the usual uninitialised-submodule case — it says so and names the fix.
 
-### cc.yaml reference
+## Several versions of a game
+
+Regions and updates of a game share most of their code. Give each version a
+folder under `versions/`, and keep what they share at the top:
+
+```
+myproject/
+├── config.yaml             settings for every version
+├── src/<binary>/           shared source, compiled for every version
+├── include/, deps/         shared headers and dependencies
+├── tools/                  ld, objcopy, objdiff-cli
+└── versions/
+    ├── CTR-P-EAAE/
+    │   ├── orig/           required
+    │   ├── symbols/        required
+    │   ├── config.yaml     optional: settings that differ
+    │   ├── src/<binary>/   optional: source for this version only
+    │   └── include/, deps/ optional: headers and dependencies for this version only
+    └── CTR-P-EAAJ/ ...
+```
+
+A `config.yaml` beside a `versions/` folder is all that makes a project
+multi-version. No version ranks above another, and any mix of shared and
+per-version source works. Each version has its own `build/`, `split/`,
+`link/`, `out/`, `build.ninja` and `objdiff.json` in its folder.
+
+```yaml
+# versions/CTR-P-EAAJ/config.yaml
+defines: [VERSION=2]            # -D for every compile, dependencies included
+
+code.bin:
+  ignored: [Item/RemovedInThisVersion.c]
+  Item/Item.c: {cc: armcc_4.1_1049, flags: [--cpu=MPCore, -O2]}
+```
+
+**Settings.** A version's `config.yaml` has the same format as the shared one.
+`compilers`, `presets` and `dependencies` merge by name and `defines` by macro,
+the version's winning; its `default` replaces the shared one; its per-file and
+wildcard rules are tried first; both `ignored` and `external` lists apply. A
+relative compiler path is relative to the file it is written in. Dependencies,
+headers and relative `-I` flags are looked for in the version's folder, then
+in the shared one.
+
+**Source.** A version file at the same path below `src/` as a shared file
+replaces it. (An `ignored:` entry for such a path means the shared copy.) If
+the two are at different paths but define the same symbol, the version's wins
+and the overlap is reported. Put small differences in `#if VERSION >= 2` in the
+shared file, as a replacement does not receive later fixes to it.
+
+**Unidentified functions.** Source is paired by name, so a name in shared source
+must mean the same function everywhere. Keep `FUN_001288e8` in its version's own
+`src/` until it is identified. A build of every version warns when shared source
+defines such a name and several versions have it at that very address. To say
+that a function at another address *is* the shared `FUN_001288e8`, give it that
+name in the version's CSV.
+
+**Code in another binary.** `external:` lets a binary claim files, folders or
+wildcards from anywhere under `src/`. If a later version moved code from
+`code.bin` into a module:
+
+```yaml
+code.bin:
+  ignored: [Indoor/*]             # optional: saves compiling it for nothing
+ModuleIndoor.cro:
+  external: [code.bin/Indoor]
+```
+
+An external file takes its compiler settings from the binary being built, with
+rules matched against its path below `src/`, then from the entry named after
+the folder it is in. `ignored:` works on that same path. One file may serve
+several binaries.
+
+### Building versions
+
+| command | effect |
+|---|---|
+| `build .` | every version |
+| `build versions/<id>`, or `build . --version <id>` | that version |
+| `build src/code.bin/Item/Item.c` | partial build, for every version that uses the file |
+| `build src/code.bin/Item/Item.c --version <id>` | the same, for one version |
+| `build versions/<id>/src/code.bin/Foo.c` | partial build, for that version |
+
+`progress`, `check`, `split`, `ninja`, `objdiff` and `clean` choose versions the
+same way. A command for every version carries on past one that fails, then
+exits with a failure and lists it. It skips, and lists, versions whose `orig/`
+is empty; asking for one by name is an error, so CI should name its versions.
+A build ends with one progress row per version, and
+`progress . --compare` lists shared symbols that match in one version but not
+in another.
+
+### Converting a project
+
+1. Create the new top folder with a `versions/` folder, and move the whole
+   project to `versions/<id>/`.
+2. Move `tools/` from there to the top.
+3. Add a top-level `config.yaml`. It may be empty while the version keeps its
+   own `config.yaml` (or `cc.yaml`), source, headers and dependencies.
+4. Run `python -m 3dsd build .`. The version's figures should be unchanged.
+5. Move settings, headers and source to the top as you like, one file at a
+   time, and add the other versions' `orig/` and `symbols/`.
+
+Moving a file to the shared `src/` changes the path the compiler is given, from
+`src/...` to `../../src/...`, so code that embeds `__FILE__` compiles to a
+different string. When you add a version header that hides a shared one of the
+same name, run `clean` on that version: ninja cannot tell that the files
+including it are out of date.
+
+### config.yaml reference
 
 | Key | Scope | Description |
 |-----|-------|-------------|
 | `compilers:` | top-level | Map of compiler names to install roots; relative paths resolve against the project |
 | `default:` | top-level | Fallback `{cc, flags}` for any file without a specific rule |
+| `defines:` | top-level | List of `NAME` or `NAME=value`, passed as `-D` to every compile, dependencies included |
 | `presets:` | top-level | Named `{cc, flags}` bundles reusable across binaries |
 | `dependencies:` | top-level | Map of dependency name to its build config; it lives at `deps/<name>` |
 | `<binary>:` | top-level | Per-binary overrides (key = binary filename, e.g. `code.bin`) |
 | `dependencies:` | per-binary | List of dependency names this binary consumes |
 | `ignored:` | per-binary | List of glob patterns for source files to skip |
+| `external:` | per-binary | Files, folders or globs under `src/`, from outside `src/<binary>/`, to compile for this binary too |
 | `presets:` | per-binary | Map of preset name to list of files/globs that use it |
 | `<filename>:` | per-binary | Direct `{cc, flags}` for one source file (path under `src/<binary>/`, or a bare file name) |
 | `"<glob>":` | per-binary | Wildcard `{cc, flags}` applied to matching source files |
@@ -337,7 +449,7 @@ python -m 3dsd build src/code.bin/Item/Item.c --symbol Item_Clear   # one symbol
 ```
 
 The project is found by walking up from the path to the nearest directory
-with a `cc.yaml` and `symbols/`. Only the named sources are compiled, with
+with a `config.yaml` and `symbols/` (or `versions/`). Only the named sources are compiled, with
 everything the compiler says about each shown in full. They are linked into
 a base of their own, and the target measures only the symbols they define
 (or the one `--symbol` names); every other byte keeps its place, unmeasured.
@@ -429,8 +541,8 @@ data object it finds that the symbol CSV also names.
   literals and statics, which armcc refers to through their section, are
   matched by content instead. See `3dsd/reloc.py`.
 
-Ninja compiles every source exactly once, with the flags `cc.yaml` gives it
-now. `build.ninja` depends only on the project's settings (`cc.yaml`, the
+Ninja compiles every source exactly once, with the flags `config.yaml` gives it
+now. `build.ninja` depends only on the project's settings (`config.yaml`, the
 symbol CSVs, the originals and 3dsd's own code): when one changes, ninja
 reruns `3dsd ninja`, which compiles nothing, and carries on with the new
 graph. Which sources the objdiff base links is decided when it is linked,
@@ -494,8 +606,16 @@ function.
 
 ## Development
 
-The package has no test suite yet; changes are checked by building a real
-project before and after and comparing the outputs. Linting is configured in
+The tests build small synthetic games end to end. They need `arm-none-eabi-gcc`,
+which stands in for armcc, and `objdiff-cli` (on PATH, or named by
+`OBJDIFF_CLI`):
+
+```bash
+python -m unittest discover tests
+```
+
+Changes are also checked by building a real project before and after and
+comparing the outputs. Linting is configured in
 `pyproject.toml`:
 
 ```bash
@@ -511,7 +631,7 @@ pylint 3dsd
 ```
 
 Both are expected to pass cleanly. Problems with a project's own inputs — a
-missing directory, a bad `cc.yaml` entry, a compiler that reports the wrong
+missing directory, a bad `config.yaml` entry, a compiler that reports the wrong
 version — are raised as `PipelineError` and printed as a one-line error
 rather than a traceback.
 

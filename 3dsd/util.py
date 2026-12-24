@@ -47,7 +47,7 @@ class PipelineError(Exception):
     """A problem with the project or its inputs, reported without a traceback.
 
     Raised for anything the user fixes by editing their project -- a missing
-    directory, a bad cc.yaml entry, a compiler that reports the wrong version
+    directory, a bad config.yaml entry, a compiler that reports the wrong version
     -- as opposed to a bug in the pipeline itself.
     """
 
