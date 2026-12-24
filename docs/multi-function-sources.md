@@ -79,12 +79,12 @@ Scanning everything costs one compile per source, parallelised and cached in
 
 `{s.stem: s for s in sources}` meant `zlib/util.c` and `png/util.c` were one
 entry, and `foo.c` and `foo.cpp` in the same folder shared the object file
-`build/<bin>/foo.o`. Per-file `cc.yaml` rules were keyed on the bare file name
+`build/<bin>/foo.o`. Per-file `config.yaml` rules were keyed on the bare file name
 with the same consequence.
 
 Fixed: a source is identified by its path relative to `src/<binary>/`, and its
 object mirrors that path — `src/code.bin/Item/Item.c` builds to
-`build/code.bin/Item/Item.c.o`. `cc.yaml` glob expansion keys on the relative
+`build/code.bin/Item/Item.c.o`. `config.yaml` glob expansion keys on the relative
 path too; a bare file name still resolves, as a fallback, so existing configs
 keep working.
 

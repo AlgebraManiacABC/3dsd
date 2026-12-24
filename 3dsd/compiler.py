@@ -10,6 +10,7 @@ from .elf import ELFHeader, SectionHeaderFlags, SectionHeaderType
 from .util import ORANGE, RED, RESET, BinaryReader, get_name, listing, use_color, warn
 
 _GRP_COMDAT = 0x1
+_STB_LOCAL = 0
 _STT_OBJECT = 1
 _STT_FUNC = 2
 _SHN_LORESERVE = 0xFF00
@@ -220,31 +221,74 @@ def discover_symbols(obj_path: Path) -> dict[str, SymbolInfo]:
     and friends), and zero-initialised data has no bytes to compare -- claiming
     it would only add unmatchable length to the target side.
     """
-    try:
-        data = obj_path.read_bytes()
-    except (OSError, ValueError):
+    obj = _read_object(obj_path)
+    if obj is None:
         return {}
-    if len(data) < ELFHeader.EHSIZE:
-        return {}
-
-    reader = BinaryReader(obj_path.name, data)
-    header = ELFHeader.from_reader(reader)
-    if not header.valid or header.shstrndx >= header.shnum:
-        return {}
-
-    sections = _read_sections(reader, header)
-    symtab = next((s for s in sections if s.type == SectionHeaderType.SHT_SYMTAB), None)
-    if symtab is None or symtab.link >= header.shnum:
-        return {}
-    strtab_sec = sections[symtab.link]
-    reader.seek(strtab_sec.off)
-    strtab = reader.read_bytes(strtab_sec.size)
-    comdat = _comdat_sections(reader, sections)
+    sections, comdat = obj.sections, obj.comdat
 
     # Grouped by section, in address order within each, so that when two
     # symbols share a name (same-named statics in different functions) the
     # one kept is always the same.
     by_section: dict[int, list[tuple[int, str, int]]] = {}
+    for name, value, size, _binding, shndx in obj.symbols:
+        # Bit 0 of a Thumb function's value is its mode, not its offset.
+        by_section.setdefault(shndx, []).append((value & ~1, name, size))
+
+    found: dict[str, SymbolInfo] = {}
+    for shndx, entries in by_section.items():
+        segment = _segment_of(sections[shndx])
+        if segment is None:
+            continue
+        for _value, name, size in sorted(entries):
+            found[name] = SymbolInfo(segment, size, shndx in comdat)
+    return found
+
+
+def global_symbols(obj_path: Path) -> dict[str, bool]:
+    """`{name: vague}` for each non-local function and object an object defines.
+
+    These are what clash when two objects are linked, zero-initialised data
+    included.
+    """
+    obj = _read_object(obj_path)
+    if obj is None:
+        return {}
+    return {name: shndx in obj.comdat
+            for name, _value, _size, binding, shndx in obj.symbols if binding != _STB_LOCAL}
+
+
+@dataclass(frozen=True)
+class _Object:
+    """The parts of a compiled object that say what it defines."""
+    sections: list[_Section]
+    comdat: set[int]
+    #: `(name, value, size, binding, section index)` of each function and object.
+    symbols: list[tuple[str, int, int, int, int]]
+
+
+def _read_object(obj_path: Path) -> _Object | None:
+    """Parse a relocatable ELF, or None if it is not a readable one."""
+    try:
+        data = obj_path.read_bytes()
+    except (OSError, ValueError):
+        return None
+    if len(data) < ELFHeader.EHSIZE:
+        return None
+
+    reader = BinaryReader(obj_path.name, data)
+    header = ELFHeader.from_reader(reader)
+    if not header.valid or header.shstrndx >= header.shnum:
+        return None
+
+    sections = _read_sections(reader, header)
+    symtab = next((s for s in sections if s.type == SectionHeaderType.SHT_SYMTAB), None)
+    if symtab is None or symtab.link >= header.shnum:
+        return None
+    strtab_sec = sections[symtab.link]
+    reader.seek(strtab_sec.off)
+    strtab = reader.read_bytes(strtab_sec.size)
+
+    symbols = []
     for j in range(symtab.size // 0x10):
         reader.seek(symtab.off + 0x10 * j)
         name_off = reader.read_u32()
@@ -260,17 +304,8 @@ def discover_symbols(obj_path: Path) -> dict[str, SymbolInfo]:
             continue
         name = get_name(strtab, name_off) if name_off < len(strtab) else ''
         if name:
-            # Bit 0 of a Thumb function's value is its mode, not its offset.
-            by_section.setdefault(shndx, []).append((value & ~1, name, size))
-
-    found: dict[str, SymbolInfo] = {}
-    for shndx, entries in by_section.items():
-        segment = _segment_of(sections[shndx])
-        if segment is None:
-            continue
-        for _value, name, size in sorted(entries):
-            found[name] = SymbolInfo(segment, size, shndx in comdat)
-    return found
+            symbols.append((name, value, size, info >> 4, shndx))
+    return _Object(sections, _comdat_sections(reader, sections), symbols)
 
 
 def _read_sections(reader: BinaryReader, header: ELFHeader) -> list[_Section]:

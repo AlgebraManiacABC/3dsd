@@ -17,6 +17,7 @@ from .config import ProjectConfig
 from .ctrtype import CRO, CTRBinary
 from .datasplit import POOL_SEGMENT, pool_section, split_data_objects, split_sections_of
 from .elf import SectionHeaderType, write_target_elf
+from .overlap import yield_to_version
 from .reloc import BaseObject, RelocRecovery, read_base
 from .util import Symbol, listing, posix, sanitize, split_names, use_color, warn
 
@@ -494,14 +495,14 @@ def generate_objdiff(config: ProjectConfig):
 
     units = []
     for name in config.binaries:
-        target_path = _rel(config.out_dir / 'objdiff_target' / name, config.working_dir)
+        target_path = config.rel(config.out_dir / 'objdiff_target' / name)
         base_elf = config.out_dir / 'objdiff_base' / name
         if not base_elf.exists() and config.sources.get(name):
             warn(f"no base ELF for {name}: the objdiff base link "
                  f"has not run or failed. Progress will read as 0%; run "
                  f"'ninja objdiff' and check the LINK_BASE output.")
-        base_path = _rel(base_elf, config.working_dir) if has_base(base_elf) else None
-        units.append((name, posix(target_path), posix(base_path) if base_path else None))
+        base_path = config.rel(base_elf) if has_base(base_elf) else None
+        units.append((name, target_path, base_path))
     out_path = config.working_dir / 'objdiff.json'
     write_objdiff_json(out_path, units)
     print(f"Generated {out_path}")
@@ -693,8 +694,8 @@ def supports_color(stream=None) -> bool:
 
 
 def format_table(rows: list[list[tuple]], total_row: list[tuple] | None = None,
-                 color: bool | None = None) -> str:
-    """Lay out measure rows as a fixed-width table.
+                 color: bool | None = None, first: str = _COLUMNS[0]) -> str:
+    """Lay out measure rows as a fixed-width table, headed `first` over their labels.
 
     Ratio cells get their numerator and denominator sized independently so the
     separators line up down the column regardless of magnitude.
@@ -703,13 +704,14 @@ def format_table(rows: list[list[tuple]], total_row: list[tuple] | None = None,
         color = supports_color()
 
     all_rows = rows + ([total_row] if total_row else [])
-    ncols = len(_COLUMNS)
+    columns = (first, *_COLUMNS[1:])
+    ncols = len(columns)
 
     # Per column: numerator/denominator widths for ratio cells, plus the width
     # any plain cell needs.
     num_w = [0] * ncols
     den_w = [0] * ncols
-    flat_w = [len(h) for h in _COLUMNS]
+    flat_w = [len(h) for h in columns]
     for row in all_rows:
         for i, (kind, left, right, _) in enumerate(row):
             if kind == _RATIO:
@@ -739,7 +741,7 @@ def format_table(rows: list[list[tuple]], total_row: list[tuple] | None = None,
         return '  ' + ' | '.join(render(c, i) for i, c in enumerate(cells))
 
     sep = '  ' + '-+-'.join('-' * w for w in widths)
-    parts = [line([_text(h) for h in _COLUMNS]), sep]
+    parts = [line([_text(h) for h in columns]), sep]
     parts += [line(r) for r in rows]
     if total_row:
         parts.append(sep)
@@ -850,13 +852,6 @@ def format_detail(units: list[dict], color: bool | None = None) -> str:
     return '\n'.join(lines)
 
 
-def _rel(path: Path, base: Path) -> Path:
-    try:
-        return path.relative_to(base)
-    except ValueError:
-        return path
-
-
 def has_base(path: Path) -> bool:
     """Whether `path` holds a linked base.
 
@@ -869,8 +864,8 @@ def has_base(path: Path) -> bool:
         return False
 
 
-def base_objects(config: ProjectConfig, bin_name: str) -> list[Path]:
-    """The objects the binary's base links, in the order it links them.
+def base_objects(config: ProjectConfig, bin_name: str) -> list[tuple[Path, Path]]:
+    """`(object, source)` for what the binary's base links, in the order it links them.
 
     Each compiled source that claims at least one symbol, ordered by the
     address of the first symbol it claims. A symbol has one owner, so no two
@@ -878,8 +873,8 @@ def base_objects(config: ProjectConfig, bin_name: str) -> list[Path]:
     """
     source_map = config.get_source_map(bin_name)
     names = split_names(config.symbols.get(bin_name, []), len(config.binaries[bin_name].data))
-    keys = dict.fromkeys(source_map[name][1] for name in names if name in source_map)
-    return [config.obj_path(bin_name, key) for key in keys]
+    keys = {source_map[name][1]: source_map[name][0] for name in names if name in source_map}
+    return [(config.obj_path(bin_name, key), src) for key, src in keys.items()]
 
 
 def link_selected_base(config: ProjectConfig, bin_name: str, ld: Path, output: Path) -> int:
@@ -901,12 +896,14 @@ def link_selected_base(config: ProjectConfig, bin_name: str, ld: Path, output: P
             output.write_bytes(b'')
         return 0
 
-    rsp = output.with_name(output.name + '.rsp')
-    rsp.write_text(''.join(f'"{posix(o)}"\n' for o in objects))
     # Staged under the binary's own name, so link_base's messages name it, in
     # a directory of the binary's own: ninja links several binaries at once.
     staged = output.parent / f'.{output.name}.new' / output.name
+    weakened = output.parent / f'.{output.name}.weak'
+    rsp = output.with_name(output.name + '.rsp')
     try:
+        linked = yield_to_version(config, objects, weakened)
+        rsp.write_text(''.join(f'"{posix(o)}"\n' for o in linked))
         status = link_base(ld, staged, rsp)
         if status != 0:
             output.unlink(missing_ok=True)
@@ -914,9 +911,10 @@ def link_selected_base(config: ProjectConfig, bin_name: str, ld: Path, output: P
         if output.exists() and output.read_bytes() == staged.read_bytes():
             staged.unlink()
         else:
-            os.replace(staged, output)
+            staged.replace(output)
         return 0
     finally:
+        shutil.rmtree(weakened, ignore_errors=True)
         staged.unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             staged.parent.rmdir()

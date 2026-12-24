@@ -1,6 +1,6 @@
 """build.ninja generation.
 
-The graph depends only on the project's settings -- cc.yaml, the symbol
+The graph depends only on the project's settings -- config.yaml, the symbol
 CSVs, the originals and 3dsd's own code -- never on a compiled object.
 build.ninja is an output of exactly those, so ninja regenerates it (a quick
 Python run, no compiling) before anything else whenever one changes, and
@@ -15,11 +15,15 @@ regeneration that would give it new ones.
 """
 
 import hashlib
+import os
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
-from .config import SYMBOLS_DIR, ProjectConfig
+from .config import INCLUDE_DIR, ProjectConfig
 from .ctrtype import CTRBinary
+from .layout import SYMBOLS_DIR, config_file
 from .util import posix, split_names
 
 _PACKAGE_DIR = Path(__file__).parent
@@ -77,7 +81,7 @@ _RULES = [
     '  description = OBJDIFF $out',
     '',
     'rule report',
-    '  command = $tool report --tools tools --output $out',
+    '  command = $tool report --tools $tools --output $out',
     '  description = REPORT $out',
     '',
     'rule verify',
@@ -95,6 +99,16 @@ def _escape_all(paths: list[str]) -> str:
     return ' '.join(_escape_ninja(p) for p in paths)
 
 
+def _quote(arg: str) -> str:
+    """One argument, quoted for the shell ninja runs a command with, if any."""
+    return subprocess.list2cmdline([arg]) if os.name == 'nt' else shlex.quote(arg)
+
+
+def _config_files(config: ProjectConfig) -> list[Path]:
+    """The project's configuration file, and for a version the shared one."""
+    return [f for f in map(config_file, config.settings.folders) if f]
+
+
 class _NinjaWriter:
     """Accumulates build.ninja lines and the targets the phony rules need."""
 
@@ -110,10 +124,7 @@ class _NinjaWriter:
 
     def rel(self, p: Path) -> str:
         """Make a path relative to working_dir for the ninja file."""
-        try:
-            return posix(p.relative_to(self.config.working_dir))
-        except ValueError:
-            return posix(p)
+        return self.config.rel(p)
 
     def config_inputs(self) -> list[str]:
         """The project settings and pipeline code everything generated reads."""
@@ -121,7 +132,7 @@ class _NinjaWriter:
         # The globs are expanded now, so a new CSV or module is tracked only
         # from the next regeneration. Adding a module means editing one that
         # imports it, which regenerates anyway.
-        inputs = [config.working_dir / 'cc.yaml', *config.originals,
+        inputs = [*_config_files(config), *config.originals,
                   *(f for f in (config.working_dir / SYMBOLS_DIR).iterdir() if f.is_file()),
                   *sorted(_PACKAGE_DIR.glob('*.py'))]
         return [self.rel(p) for p in inputs]
@@ -177,11 +188,16 @@ class _NinjaWriter:
 
     def _compile(self, bin_name: str, src_path: Path, src_key: str, build_o: str):
         cc_path, flags = self.config.get_cc(bin_name, src_key)
+        version = f'{self.config.version}: ' if self.config.version else ''
         flags_arg = '--flags=' + ','.join(flags) if flags else ''
+        # Apart from the flags, whose list is split on commas, and quoted: a
+        # define's value may hold anything.
+        for define in self.config.settings.define_flags:
+            flags_arg += ' ' + _quote(f'--define={define[2:]}').replace('$', '$$')
         self.emit(f'build {_escape_ninja(build_o)}: compile {_escape_ninja(self.rel(src_path))}',
                   f'  cc_path = {posix(cc_path.resolve())}',
                   f'  flags_arg = {flags_arg}',
-                  f'  desc = {bin_name}/{src_key}',
+                  f'  desc = {version}{bin_name}/{src_key}',
                   '')
 
     def _relink(self, bin_name: str, split_objects: list[str]):
@@ -281,6 +297,13 @@ def manifest_header(config: ProjectConfig, roundtrip: bool) -> str:
     """
     files = sorted(f'{b}/{config.src_key(b, s)}'
                    for b, srcs in config.sources.items() for s in srcs)
+    if config.version:
+        # The same key may be the shared file or a version's replacement of
+        # it, and either folder may gain a configuration or an include/.
+        files += sorted(f'{b}/{config.rel(s)}' for b, srcs in config.sources.items()
+                        for s in srcs)
+        files += [config.rel(f) for f in _config_files(config)]
+        files += [config.rel(f) for f in config.settings.folders if (f / INCLUDE_DIR).is_dir()]
     digest = hashlib.sha1('\n'.join(files).encode()).hexdigest()[:16]
     return (f'# 3dsd manifest v4 roundtrip={int(roundtrip)} '
             f'binary={config.single_binary or "*"} sources={digest}')
@@ -341,6 +364,7 @@ def generate_ninja(config: ProjectConfig, roundtrip: bool = False):
              f'objcopy = {posix(config.objcopy_path().resolve())}',
              f'tool = {tool_cmd}',
              f'linker_ld = {posix(_LINKER_LD.resolve())}',
+             f'tools = {_escape_ninja(config.rel(config.tool_dir))}',
              '',
              *_RULES)
     for bin_name, binary in config.binaries.items():
@@ -351,4 +375,5 @@ def generate_ninja(config: ProjectConfig, roundtrip: bool = False):
 
     ninja_path.write_text('\n'.join(out.lines) + '\n', encoding='utf-8')
     mode = 'progress + byte-perfect round-trip' if roundtrip else 'decomp progress'
-    print(f"Generated {ninja_path.name} ({mode}).")
+    where = f'{config.version}: ' if config.version else ''
+    print(f"{where}Generated {ninja_path.name} ({mode}).")
