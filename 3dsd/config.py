@@ -112,6 +112,7 @@ class ProjectConfig:  # pylint: disable=too-many-instance-attributes
             exh, binaries = _gather_binaries(orig_dir, single_binary)
 
         symbols, markers = _load_symbols(sym_dir, binaries, single_binary, shared is not None)
+        _check_symbol_files(working_dir, binaries, symbols)
 
         # A version compiles the shared source of the binaries it has; without
         # its originals, its symbol CSVs say which those are.
@@ -682,6 +683,21 @@ def _load_symbols(sym_dir: Path, binaries: dict[str, CTRBinary], single_binary: 
         symbols[bin_name] = sym_list
         markers[bin_name] = marks
     return symbols, markers
+
+
+def _check_symbol_files(working_dir: Path, binaries: dict[str, CTRBinary],
+                        symbols: dict[str, list[Symbol]]):
+    """Fail if a binary has no symbol CSV.
+
+    Without one the whole binary is a single unnamed gap, taken for code: the
+    report then has no data at all, which objdiff-cli calls 100% matched.
+    """
+    missing = sorted(name for name in binaries if name not in symbols)
+    if missing:
+        raise PipelineError(
+            f"No symbol CSV for {len(missing)} of {len(binaries)} binaries in "
+            f"{working_dir / ORIG_DIR}. Missing:"
+            + ''.join(f"\n  {SYMBOLS_DIR}/{name}.csv" for name in missing))
 
 
 def is_marker(name: str) -> bool:

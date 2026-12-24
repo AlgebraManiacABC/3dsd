@@ -177,7 +177,8 @@ another version.
 - **N6.** Doing N5 can clash with the version's own unidentified
   `FUN_001288e8`, as names must be unique. The error must say so, and suggest
   renaming the unidentified one.
-- **N7.** A version's CSVs may be incomplete, exactly as today.
+- **N7.** A version's CSVs may be incomplete, exactly as today, but each of its
+  binaries must have one. A missing CSV is an error.
 
 ## Commands
 

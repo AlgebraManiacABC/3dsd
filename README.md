@@ -57,7 +57,8 @@ rather than each file counting directories back to them. Nothing breaks if you
 already list it in `flags:` — it is not added twice — and a project without the
 directory is unaffected.
 
-Symbol CSVs have the header `Location,Name,Mode,Size,Segment`, e.g.
+Every binary in `orig/` needs a symbol CSV, though it need not be complete; a
+missing one is an error. Symbol CSVs have the header `Location,Name,Mode,Size,Segment`, e.g.
 `00100000,Entry,$a,00000002,".text"` (`$a` = ARM, `$t` = Thumb, `$d` = data;
 hex sizes).
 

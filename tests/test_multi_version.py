@@ -342,6 +342,15 @@ class TwoVersions(ProjectTest):
         self.assertRegex(out, r'FUN_00100000: if the one at 001000\w\w .* rename the '
                               r'unidentified one at 00100000')
 
+    def test_missing_csv(self):
+        self.binary('versions/B', [('M', func('m', 1))], 'Mod.cro')
+        (self.root / 'versions/B/symbols/Mod.cro.csv').unlink()
+        out = self.run_3dsd('build', '.', ok=False)
+        self.assertIn('No symbol CSV for 1 of 2 binaries', out)
+        self.assertIn('symbols/Mod.cro.csv', out)
+        self.assertIn('Failed: B', out)
+        self.assertEqual(set(self.matches('versions/A').values()), {100.0})
+
     def test_two_config_names(self):
         self.write('versions/A/cc.yaml', '')
         self.assertIn('both a config.yaml and a cc.yaml', self.run_3dsd('build', '.', ok=False))
@@ -435,6 +444,14 @@ code.bin:
 
 class Conversion(ProjectTest):
     """A single project, alone and then inside a multi-version one."""
+
+    def test_missing_csv(self):
+        self.binary('.', [('F', func('f', 1))])
+        self.write('config.yaml', CONFIG)
+        (self.root / 'symbols/code.bin.csv').unlink()
+        for command in ('build', 'progress', 'objdiff'):
+            self.assertIn('symbols/code.bin.csv', self.run_3dsd(command, '.', ok=False))
+        self.assertFalse((self.root / 'out/report.json').exists())
 
     def test_same_report_after_converting(self):
         self.binary('.', [('F', func('f', 1)), ('G', func('g', 2)), ('H', func('h', 3))])
