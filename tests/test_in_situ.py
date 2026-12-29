@@ -64,6 +64,23 @@ TABLE = ('.section .rodata.tab, "a"\n.global Table\n.type Table, %object\n'
 #: The original reaches TLeaf from ARM code's `b` through a veneer.
 VENEER = '.arm\n.balign 4\nVeneer: ldr pc, [pc, #-4]\n.word TLeaf\n'
 
+#: Calls through the stubs armlink makes, by their plain names.
+CALLERS = {
+    'CallsImport': function('CallsImport', ARM, 'push {r4, lr}\nbl _Z6b_funci\npop {r4, pc}'),
+    'ThumbImport': function('ThumbImport', THUMB,
+                            'push {r4, lr}\nbl _Z6b_funci\npop {r4, pc}'),
+    'TailImport': function('TailImport', ARM, 'mov r0, #1\nb _Z6b_funci'),
+    # A veneer to a function here, to an alias the CSV lacks, and to an import.
+    'CallsVeneer': function('CallsVeneer', ARM, 'push {r4, lr}\nbl Near\nbl Alias\nbl Far\n'
+                                                'pop {r4, pc}'),
+    # A veneer of a shape that is not followed.
+    'TailOther': function('TailOther', ARM, 'mov r0, #2\nb Near'),
+    'Near': function('Near', ARM, 'mov r0, #3\nbx lr'),
+}
+STUBS = {'_Z6b_funci@|static|': 'Import', '$Ven$AA$L$$Near': 'VenNear',
+         '$Ven$AA$L$$Alias': 'VenAlias', '$Ven$AA$L$$Far@|static|': 'VenFar',
+         '$Ven$AA$I$$Near': 'VenOther'}
+
 BSS = '.bss\n.global Counter\nCounter: .space 16\n'
 SCRIPT = ('SECTIONS {{ . = {base:#x}; .text : {{ *(.text) }} '
           '.rodata : {{ *(.rodata.tab) *(.rodata.str) }} .bss : {{ BssStart = .; *(.bss) }} }}')
@@ -340,6 +357,69 @@ class InSitu(ProjectTest):
         self.run_3dsd('build', '.', '--in-situ')
         self.assert_rebuilt('Mod.cro')
         self.assertEqual(set(self.summary('Mod.cro')['functions']), set(functions))
+
+    def stubs(self, name: str, base: int, callers: dict[str, str]):
+        """An original whose `callers` go through stubs, and their plain sources."""
+        module = name.endswith('.cro')
+        text = ''.join(callers.values())
+        for plain, stub in (('bl _Z6b_funci', 'bl Import'), ('b _Z6b_funci', 'b Import'),
+                            ('.word _Z6b_funci', '.word Import'), ('bl Near', 'bl VenNear'),
+                            ('bl Alias', 'bl VenAlias'), ('bl Far', 'bl VenFar'),
+                            ('b Near', 'b VenOther')):
+            text = text.replace(plain, stub)
+        near = '0' if module else 'Near'
+        text += '.arm\n.balign 4\n' + ''.join(
+            f'.type {label}, %function\n{label}: ldr pc, [pc, #-4]\n.word {word}\n'
+            for label, word in (
+                ('Import', '0'), ('VenNear', near), ('VenAlias', near), ('VenFar', '0')))
+        text += 'VenOther: nop\nb Near\n'
+        code, at = link('.text\n' + text, base)
+        rows = [(at[n][0], n, '$t' if THUMB + '\n' in body else '$a', at[n][1], '.text')
+                for n, body in callers.items()]
+        rows += [(at[label][0], stub, '$a', 8, '.text') for stub, label in STUBS.items()]
+        if 'ImportPtr' in callers:
+            rows.append((at['ImportPtr.p'][0], 'PtrPool', '$d', 4, '.text'))
+        self.original(name, cro(code) if module else code, rows)
+        for caller, source in callers.items():
+            self.source(caller, source, name)
+
+    def test_linker_stubs(self):
+        callers = {**CALLERS, 'ImportPtr': function(
+            'ImportPtr', ARM, 'ldr r0, ImportPtr.p\nbx lr', 'ImportPtr.p: .word _Z6b_funci')}
+        self.stubs('code.bin', 0x100000, callers)
+        self.stubs('Mod.cro', 0x180, CALLERS)
+        self.run_3dsd('build', '.', '--in-situ')
+        for name, functions in (('code.bin', callers), ('Mod.cro', CALLERS)):
+            with self.subTest(name):
+                self.assert_rebuilt(name)
+                summary = self.summary(name)
+                self.assertEqual(summary['left'], [])
+                self.assertEqual(set(summary['functions']), set(functions))
+                relocs = subprocess.run(
+                    ['arm-none-eabi-readelf', '-rW', self.root / 'out/objdiff_target' / name],
+                    check=True, capture_output=True, text=True).stdout
+                self.assertIn('_Z6b_funci', relocs)
+                self.assertNotRegex(relocs, r'@|\$Ven')
+
+    def test_wrong_import_is_no_match(self):
+        self.stubs('code.bin', 0x100000, CALLERS)
+        self.source('CallsImport', CALLERS['CallsImport'].replace('_Z6b_funci', '_Z6c_funci'))
+        self.run_3dsd('build', '.', '--in-situ')
+        self.assert_rebuilt()
+        self.assertEqual(set(CALLERS) - set(self.summary()['functions']), {'CallsImport'})
+
+
+class StubNames(unittest.TestCase):
+    """The names armlink gives what it makes."""
+
+    def test_called_name(self):
+        for name, called in {
+            '_Z6b_funci@|static|': '_Z6b_funci', 'FUN_00000180@Mod': 'FUN_00000180',
+            '$Ven$AA$L$$_Z6b_funci': '_Z6b_funci', '$Ven$TA$I$$f': 'f',
+            '$Ven$AA$L$$f@|static|': 'f', '_Z6b_funci': '_Z6b_funci', '$a': '$a',
+            '$Ven$AA$L$$': '$Ven$AA$L$$', '@x': '@x', 'x@': 'x@', '$Sub$$f': '$Sub$$f',
+        }.items():
+            self.assertEqual(util.called_name(name), called)
 
 
 class SplitSymbols(unittest.TestCase):
