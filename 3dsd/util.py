@@ -222,6 +222,26 @@ def sanitize(name: str) -> str:
     return re.sub(r'[<>:"/\\|?*`()\']', '_', name)
 
 
+#: What armlink calls a veneer: `$Ven$<type>$<I|L|S>$$<symbol>`.
+_VENEER_NAME = re.compile(r'\$Ven\$\w+\$\w+\$\$(?=.)')
+#: What it calls an import (PLT) stub: `<symbol>@<soname>`.
+_IMPORT_NAME = re.compile(r'(?<=[^@])@[^@]+$')
+
+
+def is_import_stub(name: str) -> bool:
+    """Whether a name is that of a stub calling into another module."""
+    return _IMPORT_NAME.search(name) is not None
+
+
+def called_name(name: str) -> str:
+    """The symbol a linker-generated stub stands for; any other name as it is.
+
+    armlink makes import stubs and veneers, so a compiled object never refers
+    to one: it names the symbol itself, and only that name can pair with it.
+    """
+    return _IMPORT_NAME.sub('', _VENEER_NAME.sub('', name, count=1))
+
+
 def posix(p: Path | str) -> str:
     """A path with forward slashes, as build.ninja and objdiff.json want."""
     return str(p).replace('\\', '/')

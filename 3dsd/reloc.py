@@ -21,7 +21,9 @@ the compiled twin deciding where to look:
   twin's offsets, so a call still pairs when the code around it has shifted.
 * The address each one reaches is looked up in the symbol CSV, and that name
   becomes the relocation's symbol. Branches inside the function are local and
-  are left alone.
+  are left alone. A call through a stub the linker made -- an import stub
+  (`f@|static|`) or a veneer (`$Ven$AA$L$$f`) -- is named for the symbol the
+  stub stands for, which is what the compiler's own relocation names.
 * The relocated bytes are rewritten to the form the compiler leaves before
   linking (`bl` as `ebfffffe`, a pool word as just its addend). objdiff reads
   the addend from those bytes, so a relocation over resolved bytes still
@@ -43,7 +45,14 @@ import struct
 from dataclasses import dataclass
 
 from .elf import ELFHeader, SectionHeaderType, TargetReloc
-from .util import BinaryReader, RelocationType, Symbol, get_name
+from .util import (
+    BinaryReader,
+    RelocationType,
+    Symbol,
+    called_name,
+    get_name,
+    is_import_stub,
+)
 
 _STT_FUNC = 2
 STT_SECTION = 3
@@ -441,6 +450,13 @@ class _CsvIndex:
             i -= 1
         return best
 
+    def stubs_at(self, off: int) -> list[Symbol]:
+        """The linker's import stubs and veneers starting at `off`, by their names."""
+        lo = bisect.bisect_left(self.addrs, off)
+        hi = bisect.bisect_right(self.addrs, off, lo)
+        return [s for s in self.syms[lo:hi]
+                if s.segment == '.text' and s.mode != '$d' and called_name(s.name) != s.name]
+
 
 class _PieceMap:
     """The target pieces of one split section, laid end to end as the base has them."""
@@ -631,8 +647,17 @@ class RelocRecovery:
                 self._add(cand, opt.rtype, name, addend)
                 return
 
-        if rtype != RelocationType.R_ARM_ABS32:
+        # What the linker's own stubs on the way are for: that is the name the
+        # compiler gave the reference, wherever the symbol itself is.
+        if rtype == RelocationType.R_ARM_ABS32:
+            stubs = self.csv.stubs_at(reach & ~1)
+        else:
+            stubs = self.csv.stubs_at(reach)
             reach = self.through_veneer(reach)
+            if reach != cand.reach:
+                stubs += self.csv.stubs_at(reach)
+        called = list(dict.fromkeys(called_name(s.name) for s in stubs))
+        whole = -PC_BIAS.get(rtype, 0)  # the addend of a reference to a symbol's start
 
         # A named reference in the twin: one address has as many names as the
         # CSV gives the symbols around it (`_ZTV...+8` and a label at the same
@@ -643,12 +668,16 @@ class RelocRecovery:
             if opt.sym.kind == STT_SECTION or not _same_class(opt.rtype, rtype):
                 continue
             sym = self.csv.by_name.get(opt.sym.name)
-            if sym is not None and self._addend(sym, reach, rtype) == opt.addend:
+            if ((sym is not None and self._addend(sym, reach, rtype) == opt.addend)
+                    or (opt.sym.name in called and opt.addend == whole)):
                 for key in [k for k, v in unused.items() if v is opt]:
                     del unused[key]
-                self._add(cand, rtype, sym.name, opt.addend)
+                self._add(cand, rtype, opt.sym.name, opt.addend)
                 return
 
+        if called:
+            self._add(cand, rtype, called[0], whole)
+            return
         target = self._resolve(reach, rtype)
         if target is None:
             self.unresolved += 1
@@ -677,12 +706,17 @@ class RelocRecovery:
         name the base never uses. The two shapes armlink emits are followed:
         `ldr pc, [pc, #-4]` with the address after it, and Thumb `bx pc` into
         an ARM `b`.
+
+        An import stub has the first shape too, but its word is for the loader
+        to fill in, as is every such word in a module: those lead nowhere here.
         """
         for _ in range(2):
             if not 0 <= reach <= len(self.orig) - 8:
                 break
+            if any(is_import_stub(s.name) for s in self.csv.stubs_at(reach)):
+                break
             word = struct.unpack_from('<I', self.orig, reach)[0]
-            if word == 0xE51FF004:
+            if word == 0xE51FF004 and self.pointers:
                 reach = struct.unpack_from('<I', self.orig, reach + 4)[0] - self.base_addr
                 reach &= ~1
             elif word == 0x46C04778:  # bx pc; nop
@@ -693,6 +727,10 @@ class RelocRecovery:
             else:
                 break
         return reach
+
+    def stub_for(self, name: str, reach: int) -> Symbol | None:
+        """The linker's stub for `name` at `reach`, if the CSV has one there."""
+        return next((s for s in self.csv.stubs_at(reach) if called_name(s.name) == name), None)
 
     def branch_target(self, off: int, rtype: int) -> int | None:
         """The binary offset the original's branch at `off` reaches, veneers

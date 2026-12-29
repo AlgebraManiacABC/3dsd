@@ -281,7 +281,8 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
         if rel.sym.kind == STT_SECTION or not rel.sym.name:
             place, addend = self._resolve_section(rel, site)
         else:
-            sym = self.recovery.csv.by_name.get(rel.sym.name)
+            sym = (self.recovery.csv.by_name.get(rel.sym.name)
+                   or self._stub(rel, site, rel.sym.name))
             if sym is None:
                 raise _LeftOutError('refer to a name that is not in the symbol CSV',
                                     rel.sym.name)
@@ -289,6 +290,15 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
         if rel.rtype in _BRANCH_RANGE:
             return self._route(rel, site, code, place, addend)
         return place, addend
+
+    def _stub(self, rel: BaseReloc, site: int, name: str) -> Symbol | None:
+        """The import stub or veneer by which the original reaches `name` at `site`."""
+        if rel.rtype in _POINTERS:
+            reach = struct.unpack_from('<I', self.recovery.orig, site)[0] - self.base_addr
+            reach = (reach - rel.addend) & ~1
+        else:
+            reach = self.recovery.branch_target(site, rel.rtype)
+        return self.recovery.stub_for(name, reach) if reach is not None else None
 
     def _resolve_section(self, rel: BaseReloc, site: int) -> tuple[_Place, int]:
         """A reference through a section symbol: by name where there is one.
@@ -329,6 +339,11 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
             # `bx pc` is the Thumb veneer; the other shape is ARM.
             thumb = self.recovery.orig[direct:direct + 4] == b'\x78\x47\xc0\x46'
             place, addend, dest = _Place(direct, thumb, True), -bias, direct
+        elif direct != dest and dest == place.addr:
+            # A veneer of another shape is known by its name alone.
+            stub = self._stub(rel, site, place.name)
+            if stub is not None:
+                place, dest = _place_of(stub), stub.addr
         reach = dest - (site + bias)
         limit = _BRANCH_RANGE[rel.rtype]
         near = -limit <= reach < limit
