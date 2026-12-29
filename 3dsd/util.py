@@ -4,6 +4,7 @@ import os
 import re
 import struct
 import sys
+from collections.abc import Iterator
 from enum import IntEnum
 from io import BytesIO
 from pathlib import Path
@@ -226,29 +227,32 @@ def posix(p: Path | str) -> str:
     return str(p).replace('\\', '/')
 
 
-def split_names(symbols: list[Symbol], bin_size: int):
-    """Yield the name of every split object, in address order.
+def split_symbols(symbols: list[Symbol], bin_size: int) -> Iterator[Symbol]:
+    """Every object the split cuts a binary into, in address order.
 
-    Named symbols give their sanitized name; each unnamed stretch between
-    them is named after its address. Together they cover the binary end to
-    end, exactly as `split_binary` cuts it.
+    Named symbols come under their sanitized name, each cut short where the
+    next begins, and each unnamed stretch between them under its address. A
+    size is the number of bytes held, so the sizes add up to the binary's; a
+    symbol past the end of the file (.bss) holds none.
+
+    A gap takes the segment of the symbol before it, except `.bss`: a label at
+    the very end of .data may be a .bss one while the page padding after it is
+    still in the file, and a .bss section would hold none of those bytes.
     """
-    sym_dict = {sym.addr: sym for sym in symbols if sym.addr >= 0}
-    addrs = sorted(sym_dict)
-    cur_addr = 0
-    addr_idx = 0
-    while addr_idx < len(addrs) or cur_addr < bin_size:
-        if addr_idx >= len(addrs):
-            yield f'{cur_addr:08x}'
-            cur_addr = bin_size
-        elif cur_addr == addrs[addr_idx]:
-            sym = sym_dict[cur_addr]
-            next_addr = addrs[addr_idx + 1] if addr_idx + 1 < len(addrs) else bin_size
-            yield sanitize(sym.name)
-            cur_addr += min(sym.size, next_addr - cur_addr)
-            addr_idx += 1
-        elif cur_addr < addrs[addr_idx]:
-            yield f'{cur_addr:08x}'
-            cur_addr = addrs[addr_idx]
-        else:
-            raise RuntimeError(f"Address tracking error at {cur_addr:08x}")
+    by_addr = {sym.addr: sym for sym in symbols if sym.addr >= 0}
+    addrs = sorted(by_addr)
+    segment = '.text'
+    cur = 0
+    for i, addr in enumerate(addrs):
+        if cur < min(addr, bin_size):
+            yield Symbol(cur, f'{cur:08x}', '$d', min(addr, bin_size) - cur, segment)
+        sym = by_addr[addr]
+        end = min(addr + sym.size, bin_size, *addrs[i + 1:i + 2])
+        size = max(end - addr, 0)
+        if sym.segment != '.bss':
+            segment = sym.segment
+        yield Symbol(addr, sanitize(sym.name), sym.mode, size,
+                     segment if size else sym.segment)
+        cur = addr + size
+    if cur < bin_size:
+        yield Symbol(cur, f'{cur:08x}', '$d', bin_size - cur, segment)

@@ -13,7 +13,7 @@ from pathlib import Path
 from .util import PipelineError
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser() -> argparse.ArgumentParser:  # pylint: disable=too-many-statements
     parser = argparse.ArgumentParser(
         prog='3dsd',
         description='CTR (3DS) decompilation pipeline with Ninja integration',
@@ -37,9 +37,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_split.add_argument('--no-progress', action='store_true')
 
     p_ninja = project_command('ninja', 'Generate build.ninja')
-    p_ninja.add_argument('--roundtrip', action='store_true',
-                         help='Also emit the byte-perfect rebuild (relink the '
-                              'split and verify it)')
+    p_ninja.add_argument('--in-situ', '--roundtrip', action='store_true',
+                         help='Also emit the in-situ rebuild (relink each original '
+                              'with the compiled code that matches, and verify it)')
 
     project_command('objdiff', 'Generate objdiff.json')
 
@@ -55,11 +55,12 @@ def _build_parser() -> argparse.ArgumentParser:
                          help='Number of parallel jobs')
     p_build.add_argument('-k', '--keep-going', action='store_true',
                          help='Keep going on errors')
-    p_build.add_argument('--roundtrip', action='store_true',
-                         help='Also split and relink the originals, verifying '
-                              'the rebuild is byte-perfect. Off by default: it '
-                              'tests the pipeline, not the decomp, and costs a '
-                              'split and link of every symbol in every binary')
+    p_build.add_argument('--in-situ', '--roundtrip', action='store_true',
+                         help='Also rebuild each original with the compiled code '
+                              'wherever it matches and original bytes elsewhere, '
+                              'verifying the result is identical. Off by default: '
+                              'it measures no progress, and costs a split and '
+                              'link of every symbol in every binary')
     p_build.add_argument('targets', nargs='*', default=None,
                          help='Full build: ninja targets (e.g. "compile"). '
                               'Partial build: more directories or source files')
@@ -92,6 +93,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_lb.add_argument('--ld', required=True)
     p_lb.add_argument('--output', required=True)
 
+    p_ls = sub.add_parser('link-in-situ',
+                          help='Relink one binary with its matching code (internal)')
+    p_ls.add_argument('dir', help='Project working directory')
+    p_ls.add_argument('--binary', required=True)
+    p_ls.add_argument('--ld', required=True)
+    p_ls.add_argument('--report', required=True)
+    p_ls.add_argument('--output', required=True)
+
     p_tgt = sub.add_parser('objdiff-target', help="Cut one binary's objdiff target (internal)")
     p_tgt.add_argument('dir', help='Project working directory')
     p_tgt.add_argument('--binary', required=True)
@@ -117,6 +126,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_chkfile = sub.add_parser('check-file', help='Verify a single binary (internal)')
     p_chkfile.add_argument('--original', required=True)
     p_chkfile.add_argument('--built', required=True)
+    p_chkfile.add_argument('--binary', required=True)
     p_chkfile.add_argument('--stamp', required=True,
                            help='Written on a match, removed on a mismatch')
 
@@ -178,14 +188,14 @@ def _run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-st
             return _on_configs(args, lambda c: run_split(c, not args.no_progress))
         case 'ninja':
             from .ninja import generate_ninja
-            return _on_configs(args, lambda c: generate_ninja(c, args.roundtrip))
+            return _on_configs(args, lambda c: generate_ninja(c, args.in_situ))
         case 'objdiff':
             from .objdiff import generate_objdiff
             return _on_configs(args, generate_objdiff)
         case 'build':
             from .build import run_build
             ok = run_build(Path(args.dir), args.jobs, args.keep_going,
-                           args.targets, args.roundtrip, args.symbol, args.version)
+                           args.targets, args.in_situ, args.symbol, args.version)
             return 0 if ok else 1
         case 'check':
             from .check import run_check
@@ -213,6 +223,10 @@ def _run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-st
             from .objdiff import link_selected_base
             config = ProjectConfig.load(Path(args.dir), args.binary)
             return link_selected_base(config, args.binary, Path(args.ld), Path(args.output))
+        case 'link-in-situ':
+            from .insitu import link_in_situ
+            return link_in_situ(Path(args.dir), args.binary, Path(args.ld),
+                                Path(args.report), Path(args.output))
         case 'objdiff-target':
             from .config import ProjectConfig
             from .objdiff import build_target
@@ -233,7 +247,8 @@ def _run(args: argparse.Namespace) -> int:  # pylint: disable=too-many-return-st
                          Path(args.output), Path(args.objcopy))
         case 'check-file':
             from .check import verify_file
-            ok = verify_file(Path(args.original), Path(args.built), Path(args.stamp))
+            ok = verify_file(Path(args.original), Path(args.built), Path(args.stamp),
+                             args.binary)
             return 0 if ok else 1
     return 0
 

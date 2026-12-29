@@ -4,9 +4,9 @@ A build pipeline for matching decompilations of 3DS binaries (`code.bin` and
 `.cro` modules). It compiles your decompiled sources with the original ARM
 compiler, finds every function and data object they define, and measures them
 against the original binary with [objdiff](https://github.com/encounter/objdiff)
-to report progress. With `--roundtrip` it also splits the original into
-per-symbol objects and relinks them, checking that the pipeline reproduces the
-binary byte for byte.
+to report progress. With `--in-situ` it also rebuilds each
+original binary with your compiled code wherever it matches, checking that the
+result is the original byte for byte.
 
 ALL work done in Claude Code using Opus 4.6 and Fable 5 models.
 
@@ -43,8 +43,8 @@ Everything else is generated and safe to delete (see `clean` below):
 
 ```
 ├── build/          compiled translation units, mirroring src/ (code.bin/Item/Item.c.o)
-├── split/          per-symbol .o carved out of the original binary (--roundtrip)
-├── link/           <bin>_linked and its .map (--roundtrip)
+├── split/          per-symbol .o carved out of the original binary (--in-situ)
+├── link/           <bin>_linked, its .map and the compiled pieces it used (--in-situ)
 ├── out/            objdiff_base/, objdiff_target/, report.json, recreated binaries
 ├── build.ninja     generated build graph
 └── objdiff.json    generated objdiff project
@@ -108,7 +108,7 @@ Put the title's `exheader.bin` in `orig/` too. It records where `code.bin`'s
 `.text`, `.rodata` and `.data` really begin and end, and when it is present
 each symbol's segment is taken from its address rather than the `Segment`
 column, with a warning listing any labels that disagree. That matters for
-`--roundtrip`: the linker gathers all `.rodata` before all `.data`, so one
+`--in-situ`: the linker gathers all `.rodata` before all `.data`, so one
 mislabelled object is moved out of address order and the verify fails.
 Progress does not depend on the labels.
 
@@ -462,26 +462,36 @@ selected file is still compiled, so all the errors show at once, but nothing
 is linked or reported.
 
 ```bash
-python -m 3dsd build . --roundtrip
+python -m 3dsd build . --in-situ
 ```
 
-adds the byte-perfect rebuild — split every symbol, link the pieces back
-together, and verify the result hashes identically to `orig/`. A mismatch
-fails the build. Every object that link consumes holds original bytes, so it
-confirms the pipeline agrees with itself (the split, the linker script, the
-CRO rebuild) rather than measuring the decomp; progress is the same either
-way. It is off by default
-because it costs a split and a link of every symbol in every binary — for
-ACNL's `code.bin` that is 74,384 objects and a link measured in minutes, versus
-seconds for the progress path. Run it when the split, the linker script or the
-CRO rebuild changed, and in CI. Other commands:
+also rebuilds each original binary (`--roundtrip`, its old name, still works).
+Every function and data object that objdiff scores at 100% is linked from your
+compiled code, at its original address; everything else is original bytes. The
+result must hash identically to `orig/`, or the build fails. It tests 3dsd and
+the claim that a function matches; it does not measure progress, which is the
+same either way.
+
+A function and its literal pools are used together or not at all. A name a
+function refers to resolves to its address in the CSV, and an unnamed literal to
+the original's copy once their contents are confirmed equal. A function with a
+reference that cannot be resolved is left as original bytes. The summary counts
+what came from source and lists the matching functions left out, with the reason.
+
+If a function that objdiff scores at 100% still links to different bytes, the
+mismatch names it, its source file and the reference that differs.
+
+Without `objdiff-cli` there are no scores, and only original bytes are used. The
+option is off by default because it costs a split and a link of every symbol in
+every binary. Use it in CI, and when the split, the linker script or the CRO
+rebuild changes. Other commands:
 
 | command | purpose |
 |---|---|
 | `python -m 3dsd progress .` | progress report without building |
-| `python -m 3dsd check .`    | verify `out/` binaries match `orig/` (needs `--roundtrip` first) |
+| `python -m 3dsd check .`    | verify `out/` binaries match `orig/` (needs `--in-situ` first) |
 | `python -m 3dsd split .`    | (re)split originals into `split/` |
-| `python -m 3dsd ninja .`    | regenerate `build.ninja` only (`--roundtrip` for the full graph) |
+| `python -m 3dsd ninja .`    | regenerate `build.ninja` only (`--in-situ` for the full graph) |
 | `python -m 3dsd objdiff .`  | regenerate `objdiff.json` only |
 | `python -m 3dsd clean .`    | remove generated output |
 

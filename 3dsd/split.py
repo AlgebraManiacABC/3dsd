@@ -8,71 +8,34 @@ from .config import ProjectConfig
 from .ctrtype import CTRBinary
 from .elf import ELF
 from .layout import SYMBOLS_DIR
-from .util import Symbol, sanitize
+from .util import Symbol, split_symbols
 
 
 def split_binary(binary: CTRBinary, split_dir: Path,
                  symbols: list[Symbol], progress: bool = True) -> list[tuple[int, Path]]:
     """Split a binary into per-symbol ELF object files."""
-    bin_data = binary.data
-    bin_size = len(bin_data)
-    symbol_dict = {sym.addr: sym for sym in symbols}
-    addrs = sorted([sym.addr for sym in symbols if sym.addr >= 0])
-    progress_addrs = {addrs[i] for i in range(0, len(addrs), max(1, len(addrs) // 100))}
+    data = binary.data
+    pieces = list(split_symbols(symbols, len(data)))
+    step = max(1, len(pieces) // 100)
     splat = []
-    total_bin_data = 0
-    total_named = 0
-    total_inter = 0
-    cur_addr = 0
-    idx = 0
-    last_segment = '.text'
-
-    while idx < len(addrs) or cur_addr < bin_size:
-        if progress and cur_addr in progress_addrs:
-            print(f"  [SPLIT] {100 * cur_addr / bin_size:.1f}%")
-
-        if idx >= len(addrs):
-            sym_name = f'{cur_addr:08x}'
-            symbol_bytes = bin_data[cur_addr:]
-            sym = Symbol(cur_addr, sym_name, '$d', bin_size - cur_addr, last_segment)
-            total_inter += sym.size
-            cur_addr += sym.size
-        elif cur_addr == addrs[idx]:
-            sym = symbol_dict[cur_addr]
-            sym_name = sanitize(sym.name)
-            next_addr = addrs[idx + 1] if idx + 1 < len(addrs) else bin_size
-            sym_size = min(sym.size, next_addr - cur_addr)
-            symbol_bytes = bin_data[sym.addr:sym.addr + sym_size]
-            sym = Symbol(cur_addr, sym_name, sym.mode, sym_size, sym.segment)
-            last_segment = sym.segment
-            cur_addr += sym.size
-            total_named += sym.size
-            idx += 1
-        elif cur_addr < addrs[idx]:
-            sym_name = f'{cur_addr:08x}'
-            symbol_bytes = bin_data[cur_addr:addrs[idx]]
-            sym = Symbol(cur_addr, sym_name, "$d", addrs[idx] - cur_addr, last_segment)
-            cur_addr = addrs[idx]
-            total_inter += sym.size
-        else:
-            raise RuntimeError(
-                f"cur_addr ({cur_addr:08x}) grew beyond next symbol ({addrs[idx]:08x})!")
-
-        o = ELF.from_bytes_single(symbol_bytes, sym)
-        total_bin_data += len(o.data)
-        o_file = split_dir / f'{sanitize(sym.name)}.o'
-        o.write(o_file)
+    for i, sym in enumerate(pieces):
+        if progress and i % step == 0:
+            print(f"  [SPLIT] {100 * i / len(pieces):.1f}%")
+        o_file = split_dir / f'{sym.name}.o'
+        ELF.from_bytes_single(data[sym.addr:sym.addr + sym.size], sym).write(o_file)
         splat.append((sym.addr, o_file))
 
-    total_symbol_size = total_named + total_inter
-    if total_bin_data != bin_size or bin_size != total_symbol_size:
-        raise RuntimeError(
-            f"Split size mismatch! Expected {bin_size}, got {total_bin_data} "
-            f"and {total_symbol_size}")
+    total = sum(sym.size for sym in pieces)
+    if total != len(data):
+        raise RuntimeError(f"Split size mismatch! Expected {len(data)}, got {total}")
 
     if progress:
         print(f"  [SPLIT] 100% ({len(splat)} objects)")
     return splat
+
+
+#: Changed whenever the split itself does, so an older one is redone.
+_SPLIT_FORMAT = b'2'
 
 
 def _split_key(binary: CTRBinary, csv_file: Path) -> str:
@@ -82,11 +45,23 @@ def _split_key(binary: CTRBinary, csv_file: Path) -> str:
     its original timestamp and can be older than the stamp while having
     completely different contents.
     """
-    h = hashlib.sha256()
+    h = hashlib.sha256(_SPLIT_FORMAT)
     h.update(binary.data)
     if csv_file.exists():
         h.update(csv_file.read_bytes())
     return h.hexdigest()
+
+
+def split_stamp(config: ProjectConfig, name: str) -> Path:
+    """The file recording what a binary was last split from."""
+    return config.split_dir / name / '.split_stamp'
+
+
+def split_is_current(config: ProjectConfig, name: str) -> bool:
+    """Whether a binary's split was made from the current original and CSV."""
+    stamp = split_stamp(config, name)
+    key = _split_key(config.binaries[name], config.working_dir / SYMBOLS_DIR / f'{name}.csv')
+    return stamp.exists() and stamp.read_text().strip() == key
 
 
 def run_split(config: ProjectConfig, progress: bool = True):
@@ -94,10 +69,8 @@ def run_split(config: ProjectConfig, progress: bool = True):
     sym_dir = config.working_dir / SYMBOLS_DIR
     for name, binary in config.binaries.items():
         split_dir = config.split_dir / name
-        stamp = split_dir / '.split_stamp'
-        key = _split_key(binary, sym_dir / f'{name}.csv')
-
-        if stamp.exists() and stamp.read_text().strip() == key:
+        stamp = split_stamp(config, name)
+        if split_is_current(config, name):
             if progress:
                 print(f"  {name}: up to date")
             continue
@@ -112,5 +85,5 @@ def run_split(config: ProjectConfig, progress: bool = True):
         print(f"Splitting {name}...")
         symbols = config.symbols.get(name, [])
         split_binary(binary, split_dir, symbols, progress)
-        stamp.write_text(key)
+        stamp.write_text(_split_key(binary, sym_dir / f'{name}.csv'))
     print("Split complete.")

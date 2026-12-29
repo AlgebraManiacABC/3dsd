@@ -46,17 +46,17 @@ from .elf import ELFHeader, SectionHeaderType, TargetReloc
 from .util import BinaryReader, RelocationType, Symbol, get_name
 
 _STT_FUNC = 2
-_STT_SECTION = 3
+STT_SECTION = 3
 _SHN_LORESERVE = 0xFF00
 
-_ARM_BRANCHES = (RelocationType.R_ARM_CALL, RelocationType.R_ARM_JUMP24,
+ARM_BRANCHES = (RelocationType.R_ARM_CALL, RelocationType.R_ARM_JUMP24,
                  RelocationType.R_ARM_PC24)
 _THUMB_SHORT = (RelocationType.R_ARM_THM_JUMP11, RelocationType.R_ARM_THM_JUMP8)
 
 #: Where a branch's pc reads from, relative to the instruction. The compiler
 #: folds the same bias into a branch relocation's addend (`bl` to the symbol
 #: itself is `ebfffffe`: an addend of -8).
-_PC_BIAS = {
+PC_BIAS = {
     RelocationType.R_ARM_CALL: 8, RelocationType.R_ARM_JUMP24: 8,
     RelocationType.R_ARM_PC24: 8, RelocationType.R_ARM_THM_PC22: 4,
     RelocationType.R_ARM_THM_JUMP11: 4, RelocationType.R_ARM_THM_JUMP8: 4,
@@ -74,7 +74,7 @@ def _sext(value: int, bits: int) -> int:
 
 def implicit_addend(rtype: int, b: bytes) -> int:
     """The addend a REL relocation carries in its bytes, decoded as objdiff does."""
-    if rtype in _ARM_BRANCHES:
+    if rtype in ARM_BRANCHES:
         return _sext((struct.unpack_from('<I', b)[0] & 0xFFFFFF) << 2, 26)
     if rtype == RelocationType.R_ARM_THM_PC22:
         hi, lo = struct.unpack_from('<HH', b)
@@ -93,7 +93,7 @@ def encode(rtype: int, original: bytes, addend: int) -> bytes:
     a Thumb function, and the linker turns it into `blx`. Leaving the linked
     `blx` would mismatch the opcode as well.
     """
-    if rtype in _ARM_BRANCHES:
+    if rtype in ARM_BRANCHES:
         top = struct.unpack_from('<I', original)[0] & 0xFF000000
         if rtype == RelocationType.R_ARM_CALL or top >> 28 == 0xF:
             top = 0xEB000000
@@ -139,7 +139,7 @@ class BaseReloc:
 
     def reach(self) -> int:
         """Section offset this relocation refers to, branch bias included."""
-        return self.sym.value + self.addend + _PC_BIAS.get(self.rtype, 0)
+        return self.sym.value + self.addend + PC_BIAS.get(self.rtype, 0)
 
 
 class BaseObject:
@@ -157,7 +157,7 @@ class BaseObject:
         # Every symbol per section, ordered the way objdiff orders them.
         self._ordered: dict[int, list[BaseSymbol]] = {}
         for sym in symbols:
-            if sym.kind == _STT_SECTION or not 0 < sym.shndx < len(names):
+            if sym.kind == STT_SECTION or not 0 < sym.shndx < len(names):
                 continue
             self._ordered.setdefault(sym.shndx, []).append(sym)
             if not sym.name:
@@ -185,15 +185,18 @@ class BaseObject:
 
     def relocs_in(self, sym: BaseSymbol) -> dict[int, BaseReloc]:
         """The relocations inside `sym`, keyed by offset from its start."""
-        start = sym.start
-        rels = self.relocs.get(sym.shndx, [])
+        return {rel.offset - sym.start: rel
+                for rel in self.relocs_between(sym.shndx, sym.start, sym.start + sym.size)}
+
+    def relocs_between(self, shndx: int, start: int, end: int) -> list[BaseReloc]:
+        """A section's relocations from `start` up to `end`, in offset order."""
+        rels = self.relocs.get(shndx, [])
         lo = bisect.bisect_left(rels, start, key=lambda r: r.offset)
-        out = {}
-        for rel in rels[lo:]:
-            if rel.offset >= start + sym.size:
-                break
-            out[rel.offset - start] = rel
-        return out
+        return rels[lo:bisect.bisect_left(rels, end, lo, key=lambda r: r.offset)]
+
+    def section(self, name: str) -> int | None:
+        """The index of the section called `name`."""
+        return self._index.get(name)
 
     def named_at(self, shndx: int, offset: int) -> tuple[BaseSymbol, int] | None:
         """The named symbol covering `offset` in a section, and the offset into it."""
@@ -216,7 +219,7 @@ class BaseObject:
         symbol ending before it. A mapping symbol (`$d`) qualifies. Only when
         none does is the section symbol kept, shown as `[.rodata]`.
         """
-        if rel.sym.kind != _STT_SECTION:
+        if rel.sym.kind != STT_SECTION:
             return rel.sym.name, rel.addend
         target = rel.sym.value + rel.addend
         entries = self._ordered.get(rel.sym.shndx, [])
@@ -409,7 +412,7 @@ def _scan_thumb(data: bytes, start: int, end: int, types: set[int],
 
 def _same_class(a: int, b: int) -> bool:
     """Whether two relocation types fit the same instruction."""
-    if a in _ARM_BRANCHES and b in _ARM_BRANCHES:
+    if a in ARM_BRANCHES and b in ARM_BRANCHES:
         return True
     return a == b
 
@@ -471,7 +474,7 @@ class _PieceMap:
         return None
 
 
-class RelocRecovery:  # pylint: disable=too-few-public-methods
+class RelocRecovery:
     """Recovers one binary's target relocations against its base ELF."""
 
     def __init__(self, data: bytes, csv: list[Symbol], base: BaseObject,
@@ -620,8 +623,8 @@ class RelocRecovery:  # pylint: disable=too-few-public-methods
         options = [partner] if partner is not None else []
         options += [r for r in unused.values() if r is not partner]
         for opt in options:
-            if (opt.sym.kind == _STT_SECTION and _same_class(opt.rtype, rtype)
-                    and self._same_referent(opt, reach)):
+            if (opt.sym.kind == STT_SECTION and _same_class(opt.rtype, rtype)
+                    and self.same_referent(opt, reach)):
                 for key in [k for k, v in unused.items() if v is opt]:
                     del unused[key]
                 name, addend = self.base.objdiff_view(opt)
@@ -629,7 +632,7 @@ class RelocRecovery:  # pylint: disable=too-few-public-methods
                 return
 
         if rtype != RelocationType.R_ARM_ABS32:
-            reach = self._through_veneer(reach)
+            reach = self.through_veneer(reach)
 
         # A named reference in the twin: one address has as many names as the
         # CSV gives the symbols around it (`_ZTV...+8` and a label at the same
@@ -637,7 +640,7 @@ class RelocRecovery:  # pylint: disable=too-few-public-methods
         # name is used whenever the CSV symbol of that name reaches the same
         # byte with the same addend; the nearest CSV symbol is the fallback.
         for opt in options:
-            if opt.sym.kind == _STT_SECTION or not _same_class(opt.rtype, rtype):
+            if opt.sym.kind == STT_SECTION or not _same_class(opt.rtype, rtype):
                 continue
             sym = self.csv.by_name.get(opt.sym.name)
             if sym is not None and self._addend(sym, reach, rtype) == opt.addend:
@@ -664,9 +667,9 @@ class RelocRecovery:  # pylint: disable=too-few-public-methods
             return reach - start
         if not sym.addr <= reach < sym.addr + max(sym.size, 1):
             return None
-        return reach - sym.addr - _PC_BIAS[rtype]
+        return reach - sym.addr - PC_BIAS[rtype]
 
-    def _through_veneer(self, reach: int) -> int:
+    def through_veneer(self, reach: int) -> int:
         """Where a branch really goes, if it lands on a linker veneer.
 
         The base calls the function itself; the linker may have routed the
@@ -691,6 +694,16 @@ class RelocRecovery:  # pylint: disable=too-few-public-methods
                 break
         return reach
 
+    def branch_target(self, off: int, rtype: int) -> int | None:
+        """The binary offset the original's branch at `off` reaches, veneers
+        not followed; None if there is no branch of that kind there."""
+        arm = rtype in ARM_BRANCHES
+        size = 2 if rtype in _THUMB_SHORT else 4
+        found = (_scan_arm if arm else _scan_thumb)(
+            self.orig, off, off + size, set(ARM_BRANCHES) if arm else {rtype},
+            self.base_addr, set())
+        return found[0].reach if found else None
+
     def _resolve(self, reach: int, rtype: int) -> tuple[Symbol, int] | None:
         """The CSV symbol a reference reaches, and the addend that reaches it."""
         if rtype == RelocationType.R_ARM_ABS32:
@@ -703,9 +716,9 @@ class RelocRecovery:  # pylint: disable=too-few-public-methods
         sym = self.csv.containing(reach)
         if sym is None:
             return None
-        return sym, reach - sym.addr - _PC_BIAS[rtype]
+        return sym, reach - sym.addr - PC_BIAS[rtype]
 
-    def _same_referent(self, rel: BaseReloc, reach: int) -> bool:
+    def same_referent(self, rel: BaseReloc, reach: int) -> bool:
         """Whether a section-relative base reference and the target agree."""
         base_off = rel.reach()
         if rel.rtype == RelocationType.R_ARM_ABS32 and self._is_thumb_code(reach):

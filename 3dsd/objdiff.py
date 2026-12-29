@@ -1,4 +1,5 @@
 """objdiff integration: target ELFs, objdiff.json, the base link and progress."""
+# pylint: disable=too-many-lines
 
 import bisect
 import contextlib
@@ -19,7 +20,7 @@ from .datasplit import POOL_SEGMENT, pool_section, split_data_objects, split_sec
 from .elf import SectionHeaderType, write_target_elf
 from .overlap import yield_to_version
 from .reloc import BaseObject, RelocRecovery, read_base
-from .util import Symbol, listing, posix, sanitize, split_names, use_color, warn
+from .util import Symbol, listing, posix, sanitize, split_symbols, use_color, warn
 
 _ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
 _STD_OUTPUT_HANDLE = -11
@@ -233,17 +234,13 @@ def build_target(config: ProjectConfig, name: str,  # pylint: disable=too-many-a
     """
     binary = config.binaries[name]
     data = binary.data
-    csv, marks = _place_markers(name, config.symbols.get(name, []),
-                                config.markers.get(name, []), len(data), binary.base_addr)
     base = read_base(base_path.read_bytes()) if has_base(base_path) else None
-    split = split_sections_of(base.names) if base is not None else {}
-    raw = _route_data(csv, decompiled, split)
-    syms = _keep_text_gaps(_skip_data_padding(_complete_symbols(raw, len(data))), csv)
+    csv, marks, syms = target_symbols(config, name, base, decompiled)
     if scope is None:
         _warn_unnamed(name, syms, binary.base_addr,
                       set(base.by_name) if base is not None else set())
     if base is not None:
-        syms, cut = _cut_pools(syms, marks, set(base.names))
+        syms, cut = cut_pools(syms, marks, set(base.names))
         # A cut function's markers are spent: its pieces are its sections.
         marks.mapping = [m for m in marks.mapping
                          if not any(a <= m[0] < b for a, b in cut)]
@@ -258,6 +255,22 @@ def build_target(config: ProjectConfig, name: str,  # pylint: disable=too-many-a
         labelled = len(syms) - sum(1 for s in syms if s.is_stdlib)
         note = f", {std_bytes:,} std bytes discounted" if std_bytes else ""
         print(f"  {name}: {len(data):,} bytes, {labelled} symbols{note}{rel_note} -> {out}")
+
+
+def target_symbols(config: ProjectConfig, name: str, base: BaseObject | None,
+                   decompiled: dict[str, str]) -> tuple[list[Symbol], "_Markers", list[Symbol]]:
+    """`(csv, marks, symbols)`: a binary's bytes laid out as objdiff measures them.
+
+    `csv` is the symbol CSV with its trailing pools named, `symbols` covers
+    every byte, each in the section it pairs in. Pools inside a function are
+    still part of it; `cut_pools` takes them out.
+    """
+    binary = config.binaries[name]
+    csv, marks = _place_markers(name, config.symbols.get(name, []), config.markers.get(name, []),
+                                len(binary.data), binary.base_addr)
+    raw = _route_data(csv, decompiled, split_sections_of(base.names) if base is not None else {})
+    return csv, marks, _keep_text_gaps(
+        _skip_data_padding(_complete_symbols(raw, len(binary.data))), csv)
 
 
 def _apply_scope(syms: list[Symbol], scope: set[str]) -> list[Symbol]:
@@ -357,7 +370,7 @@ def _place_markers(name: str, csv: list[Symbol], markers: list[Symbol],  # pylin
     return csv + trailing, out
 
 
-def _cut_pools(syms: list[Symbol], marks: _Markers,
+def cut_pools(syms: list[Symbol], marks: _Markers,
                base_sections: set[str]) -> tuple[list[Symbol], list[tuple[int, int]]]:
     """Cut the literal pools out of the middle of each decompiled function.
 
@@ -873,8 +886,9 @@ def base_objects(config: ProjectConfig, bin_name: str) -> list[tuple[Path, Path]
     objects share a first symbol and the order is fixed.
     """
     source_map = config.get_source_map(bin_name)
-    names = split_names(config.symbols.get(bin_name, []), len(config.binaries[bin_name].data))
-    keys = {source_map[name][1]: source_map[name][0] for name in names if name in source_map}
+    pieces = split_symbols(config.symbols.get(bin_name, []), len(config.binaries[bin_name].data))
+    owners = (source_map[p.name] for p in pieces if p.name in source_map)
+    keys = {key: src for src, key in owners}
     return [(config.obj_path(bin_name, key), src) for key, src in keys.items()]
 
 
