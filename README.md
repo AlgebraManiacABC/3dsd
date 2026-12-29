@@ -601,7 +601,9 @@ barely underway. Colour is emitted only when stdout is a terminal, and setting
 Progress is computed by `objdiff-cli`, which is looked up on `PATH` and then in
 the project's `tools/` directory; without it the rest of the build still runs.
 Its full report — per unit, per section and per symbol — is saved,
-pretty-printed, to `out/report.json`. Open the project in the objdiff GUI
+pretty-printed, to `out/report.json`. A function must also refer to the same
+names as the original to reach 100%: a call to the wrong function, or to one the
+CSV names differently, counts against it. Open the project in the objdiff GUI
 (`objdiff.json` is generated for you) for instruction-level diffs of any
 function.
 

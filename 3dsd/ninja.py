@@ -250,7 +250,8 @@ class _NinjaWriter:
         units = ' '.join(f'--unit {_escape_ninja(name)} {_escape_ninja(target)} '
                          f'{_escape_ninja(base)}' for name, target, base in self.units)
         bases = [b for _, _, b in self.units]
-        self.emit(f'build objdiff.json: objdiff_json | {_escape_all(bases)}',
+        writer = self.rel(_PACKAGE_DIR / 'objdiff.py')
+        self.emit(f'build objdiff.json: objdiff_json | {_escape_all([*bases, writer])}',
                   f'  units = {units}',
                   '')
         inputs = [t for _, t, _ in self.units] + bases

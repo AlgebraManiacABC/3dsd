@@ -518,6 +518,7 @@ def write_objdiff_json(path: Path, units: list[tuple[str, str, str | None]]):
         "$schema": "https://raw.githubusercontent.com/encounter/objdiff/main/config.schema.json",
         "build_target": False,
         "build_base": False,
+        "options": {"functionRelocDiffs": "name_address"},
         "units": [{"name": name, "target_path": target, "base_path": base,
                    "metadata": {"progress_categories": [name]}}
                   for name, target, base in units],

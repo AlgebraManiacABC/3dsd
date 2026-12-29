@@ -356,6 +356,29 @@ class TwoVersions(ProjectTest):
         self.assertIn('both a config.yaml and a cc.yaml', self.run_3dsd('build', '.', ok=False))
 
 
+class References(ProjectTest):
+    """What a function refers to counts towards its match."""
+
+    def test_wrong_callee(self):
+        def caller(name: str, callee: str) -> str:
+            return f'int {callee}(int); int {name}(int x) {{ return {callee}(x) + 1; }}\n'
+
+        self.write('config.yaml', CONFIG)
+        functions = [('One', func('One', 1)), ('Two', func('Two', 2)),
+                     ('Caller', caller('Caller', 'One'))]
+        self.binary('.', functions)
+        for name, source in functions:
+            self.write(f'src/code.bin/{name}.c', source)
+        self.run_3dsd('build', '.')
+        self.assertEqual(set(self.matches('.').values()), {100.0})
+
+        self.write('src/code.bin/Caller.c', caller('Caller', 'Two'))
+        self.run_3dsd('build', '.')
+        matches = self.matches('.')
+        self.assertLess(matches.pop('Caller'), 100.0)
+        self.assertEqual(set(matches.values()), {100.0})
+
+
 class Settings(ProjectTest):
     """How the two configuration files, headers and dependencies combine."""
 
