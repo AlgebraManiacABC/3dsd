@@ -73,7 +73,7 @@ def original(functions: list[tuple[str, str]], base: int) -> tuple[bytes, str]:
                         str(elf), str(tmp / 'bin')], check=True)
         listing = subprocess.run(['arm-none-eabi-nm', '-n', '-S', str(elf)], check=True,
                                  capture_output=True, text=True).stdout
-        found = re.findall(r'^(\w+) (\w+) T (\w+)$', listing, re.M)
+        found = re.findall(r'^(\w+) (\w+) T (\w+)$', listing, re.MULTILINE)
         assert len(found) == len(functions), listing
         for (addr, size, _), (name, _) in zip(found, functions, strict=True):
             rows.append(f'{addr},{name},$a,{size},".text"')
@@ -83,11 +83,12 @@ def original(functions: list[tuple[str, str]], base: int) -> tuple[bytes, str]:
 def cro(code: bytes) -> bytes:
     """A minimal CRO module holding `code` at 0x180."""
     seg = ctrtype.SegmentOffset.from_reader(util.BinaryReader('zero', bytes(16)))
-    end = 0x180 + len(code)
+    end = 0x180 + len(code) + 4
     raw = util.WritableBytes
     names = list(ctrtype._CRO_TABLES)  # pylint: disable=protected-access
     tables = {n: ctrtype.OffObject(end, raw(b'')) for n in names}
     tables['text'] = ctrtype.OffObject(0x180, raw(code))
+    tables['module_name'] = ctrtype.OffObject(end - 4, util.WritableStr('Mod'))
     module = ctrtype.CRO(misc_info=bytes(0xC), cro_size=end, bss_size=0, misc_info_2=bytes(8),
                          nnro_control_object=seg, on_load=seg, on_exit=seg, on_unresolved=seg,
                          **tables)

@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 from .config import ProjectConfig
+from .insitu import print_summary as print_in_situ
 from .layout import VERSIONS_DIR, Project, find_project
 from .ninja import generate_ninja, manifest_is_current
 from .objdiff import print_report, supports_color
@@ -38,7 +39,7 @@ def _find_ninja() -> str | None:
 
 
 def run_build(path: Path, jobs: int | None, keep_going: bool,  # pylint: disable=too-many-arguments,too-many-positional-arguments
-              targets: list[str] | None, roundtrip: bool = False,
+              targets: list[str] | None, in_situ: bool = False,
               symbol: str | None = None, version: str | None = None) -> bool:
     """Build what `path` names; True if everything built.
 
@@ -62,8 +63,8 @@ def run_build(path: Path, jobs: int | None, keep_going: bool,  # pylint: disable
         # ninja targets mean nothing to a partial build.
         scopes = [path, *(Path(t) for t in targets or [])]
         inside = _check_scopes(project, scopes)
-        if roundtrip:
-            raise PipelineError("--roundtrip applies to a full build; "
+        if in_situ:
+            raise PipelineError("--in-situ applies to a full build; "
                                 "give the project directory for one.")
         return _build_partial(project, inside, version, [s.resolve() for s in scopes],
                               jobs, symbol)
@@ -72,14 +73,14 @@ def run_build(path: Path, jobs: int | None, keep_going: bool,  # pylint: disable
         raise PipelineError(f"--symbol needs the file that defines it: "
                             f"build <path/to/source.c> --symbol {symbol}")
     if not project.multi:
-        return _run_full(ProjectConfig.load(project.root), jobs, keep_going, targets, roundtrip)
+        return _run_full(ProjectConfig.load(project.root), jobs, keep_going, targets, in_situ)
 
     selection = select_versions(project, {project.version} - {None}, version)
     configs: dict[str, ProjectConfig] = {}
 
     def build_one(folder: Path) -> bool:
         config = configs[folder.name] = ProjectConfig.load(folder)
-        return _run_full(config, jobs, keep_going, targets, roundtrip)
+        return _run_full(config, jobs, keep_going, targets, in_situ)
 
     ok = run_each(selection, build_one)
     if selection.every:
@@ -133,19 +134,19 @@ def _build_partial(project: Project, inside: set[str], version: str | None,  # p
 
 
 def _run_full(config: ProjectConfig, jobs: int | None, keep_going: bool,
-              targets: list[str] | None, roundtrip: bool) -> bool:
+              targets: list[str] | None, in_situ: bool) -> bool:
     """Run the whole pipeline once; True if ninja succeeded."""
-    # The split exists only to feed the round-trip: the objdiff target is cut
+    # The split exists only to feed the in-situ rebuild: the objdiff target is cut
     # from the original binary directly, so a progress build never reads it.
-    if roundtrip:
+    if in_situ:
         _print("=== Split ===")
         run_split(config, progress=True)
 
     # Ninja keeps build.ninja current as the settings change (ninja.py); it
     # is written here only when ninja could not know it is out of date.
-    if not manifest_is_current(config, roundtrip):
+    if not manifest_is_current(config, in_situ):
         _print("=== Ninja ===")
-        generate_ninja(config, roundtrip)
+        generate_ninja(config, in_situ)
 
     ninja_bin = _find_ninja()
     if not ninja_bin:
@@ -178,6 +179,9 @@ def _run_full(config: ProjectConfig, jobs: int | None, keep_going: bool,
             print_report(report)
         else:
             _print("  No report: see the REPORT step above.")
+    if in_situ and not targets:
+        _print("=== In-situ ===")
+        print_in_situ(config)
 
     return True
 

@@ -550,7 +550,7 @@ def _apply_exheader_segments(sym_path: Path, symbols: list[Symbol],
     """Take each symbol's segment from where the exheader says it lies.
 
     The CSV's Segment column is a label someone chose, while the exheader is
-    the binary's real layout, and the round-trip depends on the two agreeing:
+    the binary's real layout, and the in-situ rebuild depends on the two agreeing:
     the split names each object's section after its segment, and linker.ld
     gathers every .rodata input before every .data one. A .data label inside
     the read-only pages therefore moves that object after all the .rodata

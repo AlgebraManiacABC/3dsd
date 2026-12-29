@@ -139,20 +139,60 @@ class SymbolTableEntry:
         writer.write_u16(self.shndx)
 
 
-class ELF:
-    """A single-section relocatable object built from original bytes.
+SHN_UNDEF = 0
+SHN_ABS = 0xFFF1
+STT_OBJECT = 1
+STT_FUNC = 2
 
-    This is what the split writes: one symbol's bytes in a section named
+
+@dataclass(frozen=True)
+class ObjectSymbol:
+    """A global symbol for `ELF.from_symbols`: in its section (`shndx` 1) or absolute."""
+    name: str
+    value: int
+    size: int
+    kind: int
+    shndx: int = 1
+
+
+class ELF:
+    """A single-section relocatable object.
+
+    The split writes one per symbol: its original bytes in a section named
     after its segment, with a mapping symbol (`$a`/`$t`/`$d`) and one global.
+    The in-situ link (insitu.py) writes one per piece of compiled code.
     """
 
     def __init__(self, data: bytes, segment: str, strtab_bytes: bytes,
-                 local_syms: list[SymbolTableEntry], global_syms: list[SymbolTableEntry]):
+                 local_syms: list[SymbolTableEntry], global_syms: list[SymbolTableEntry],
+                 relocs: list[tuple[int, int]] | None = None):
         self.data = data
         self.segment = segment
         self.strtab_bytes = strtab_bytes
         self.local_syms = local_syms
         self.global_syms = global_syms
+        self.relocs = relocs or []   # (r_offset, r_info)
+
+    @classmethod
+    def from_symbols(cls, data: bytes, segment: str, symbols: list["ObjectSymbol"],
+                     relocs: list["TargetReloc"]) -> "ELF":
+        """An object defining `symbols`, its bytes relocated by `relocs`.
+
+        A relocation's `addr` is its offset in `data`. A name `relocs` refer to
+        and `symbols` do not define is left undefined, for the linker.
+        """
+        known = {s.name for s in symbols}
+        undefined = [n for n in dict.fromkeys(r.symbol for r in relocs) if n not in known]
+        strtab = bytearray(b'\x00')
+        entries = []
+        index = {}
+        for sym in [*symbols, *(ObjectSymbol(n, 0, 0, 0, SHN_UNDEF) for n in undefined)]:
+            index.setdefault(sym.name, len(entries) + 1)
+            entries.append(SymbolTableEntry(len(strtab), sym.value, sym.size,
+                                            _STB_GLOBAL_NOTYPE | sym.kind, 0, sym.shndx))
+            strtab += sym.name.encode('utf-8') + b'\x00'
+        return cls(data, segment, bytes(strtab), [], entries,
+                   [(r.addr, index[r.symbol] << 8 | r.rtype) for r in relocs])
 
     @classmethod
     def from_bytes_single(cls, b: bytes, symbol: Symbol) -> "ELF":
@@ -195,7 +235,15 @@ class ELF:
             writer.write_str('.strtab')
         shstrtab_name_off = writer.tell() - shstrtab_off
         writer.write_str('.shstrtab')
+        rel_name_off = writer.tell() - shstrtab_off
+        if self.relocs:
+            writer.write_str('.rel' + self.segment)
+        shstrtab_end = writer.tell()
         pad_to_4(writer)
+        rel_off = writer.tell()
+        for offset, info in self.relocs:
+            writer.write_u32(offset)
+            writer.write_u32(info)
 
         sh_off = writer.tell()
         SectionHeaderEntry(0, 0, 0, 0, 0, 0, 0, 0, 0, 0).write(writer)
@@ -209,12 +257,15 @@ class ELF:
             SectionHeaderEntry(strtab_name_off, SectionHeaderType.SHT_STRTAB, 0, 0,
                                strtab_off, len(self.strtab_bytes), 0, 0, 0).write(writer)
         SectionHeaderEntry(shstrtab_name_off, SectionHeaderType.SHT_STRTAB, 0, 0,
-                           shstrtab_off, sh_off - shstrtab_off, 0, 0, 0, 0).write(writer)
+                           shstrtab_off, shstrtab_end - shstrtab_off, 0, 0, 0, 0).write(writer)
+        if self.relocs:
+            SectionHeaderEntry(rel_name_off, SectionHeaderType.SHT_REL, _SHF_INFO_LINK, 0,
+                               rel_off, 8 * len(self.relocs), 2, 1, 8).write(writer)
 
         writer.seek(0x20)
         writer.write_u32(sh_off)
         writer.seek(0x30)
-        writer.write_u16(5 if has_syms else 3)
+        writer.write_u16((5 if has_syms else 3) + bool(self.relocs))
         writer.write_u16(4 if has_syms else 2)
         writer.flush(o_file)
 
