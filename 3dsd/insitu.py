@@ -49,7 +49,7 @@ from .reloc import (
     encode,
     read_base,
 )
-from .split import split_is_current
+from .split import object_path, split_is_current
 from .util import (
     PipelineError,
     RelocationType,
@@ -487,7 +487,7 @@ def _write_objects(config: ProjectConfig, bin_name: str, split: list[Symbol],
         shutil.rmtree(work)
     folder = config.split_dir / bin_name
     if chosen is None:
-        return [folder / f'{s.name}.o' for s in split]
+        return [object_path(folder, s) for s in split]
 
     work.mkdir(parents=True)
     pieces = {p.addr: p for p in chosen.pieces}
@@ -499,7 +499,7 @@ def _write_objects(config: ProjectConfig, bin_name: str, split: list[Symbol],
             continue  # replaced
         piece = pieces.get(sym.addr)
         if piece is None:
-            objects.append(folder / f'{sym.name}.o')
+            objects.append(object_path(folder, sym))
             defined[sym.name] = (sym.addr, sym.mode == '$t')
             continue
         until = piece.addr + len(piece.data)

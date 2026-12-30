@@ -435,6 +435,27 @@ class SplitSymbols(unittest.TestCase):
             (12, 2, '0000000c', '.data'), (14, 0, 'zi', '.bss'), (14, 6, '0000000e', '.data'),
             (40, 0, 'far', '.bss')])
 
+    def test_refused_names_are_shortened(self):
+        split = importlib.import_module('3dsd.split')
+        syms = [util.Symbol(0, 'Fine', '$a', 4, '.text'),
+                util.Symbol(4, 'n' * 300 + 'a', '$a', 4, '.text'),
+                util.Symbol(8, 'n' * 300 + 'b', '$a', 4, '.text')]
+        binary = unittest.mock.Mock(data=b'AAAABBBBCCCC')
+        with tempfile.TemporaryDirectory() as tmp:
+            made = [p for _, p in split.split_binary(binary, Path(tmp), syms, progress=False)]
+            self.assertEqual([p.name for p in made], [
+                'Fine.o', 'n' * 40 + '~00000004.o', 'n' * 40 + '~00000008.o'])
+            self.assertEqual([split.object_path(Path(tmp), s) for s in syms], made)
+            for path, sym in zip(made, syms):
+                self.assertIn(sym.name.encode() + b'\0', path.read_bytes())
+
+    def test_nothing_can_be_written(self):
+        split = importlib.import_module('3dsd.split')
+        binary = unittest.mock.Mock(data=b'AAAA')
+        with (unittest.mock.patch.object(Path, 'write_bytes', side_effect=OSError(28, 'No space')),
+              self.assertRaisesRegex(util.PipelineError, 'split object of Fn: No space')):
+            split.split_binary(binary, Path('x'), [util.Symbol(0, 'Fn', '$a', 4, '.text')], False)
+
 
 if __name__ == '__main__':
     unittest.main()
