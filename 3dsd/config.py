@@ -668,21 +668,25 @@ def _load_symbols(sym_dir: Path, binaries: dict[str, CTRBinary], single_binary: 
             continue
         if single_binary and single_binary not in f.name:
             continue
-        sym_list = _gather_symbols(f)
-        marks = [s for s in sym_list if is_marker(s.name)]
-        sym_list = [s for s in sym_list if not is_marker(s.name)]
-        bin_name = f.stem
-        # Before the addresses go relative, so the reports quote the same
-        # addresses the CSV does.
-        _check_unique_names(f, sym_list, in_version)
-        if bin_name in binaries and binaries[bin_name].exheader:
-            _apply_exheader_segments(f, sym_list, binaries[bin_name])
-        if bin_name in binaries:
-            for sym in sym_list + marks:
-                sym.addr -= binaries[bin_name].base_addr
-        symbols[bin_name] = sym_list
-        markers[bin_name] = marks
+        symbols[f.stem], markers[f.stem] = load_symbol_file(f, binaries.get(f.stem), in_version)
     return symbols, markers
+
+
+def load_symbol_file(path: Path, binary: CTRBinary | None,
+                     in_version: bool = False) -> tuple[list[Symbol], list[Symbol]]:
+    """`(symbols, markers)` of one CSV, addresses made relative to its binary."""
+    sym_list = _gather_symbols(path)
+    marks = [s for s in sym_list if is_marker(s.name)]
+    sym_list = [s for s in sym_list if not is_marker(s.name)]
+    # Before the addresses go relative, so the reports quote the same
+    # addresses the CSV does.
+    _check_unique_names(path, sym_list, in_version)
+    if binary is not None:
+        if binary.exheader:
+            _apply_exheader_segments(path, sym_list, binary)
+        for sym in sym_list + marks:
+            sym.addr -= binary.base_addr
+    return sym_list, marks
 
 
 def _check_symbol_files(working_dir: Path, binaries: dict[str, CTRBinary],

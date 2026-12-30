@@ -18,6 +18,12 @@ objects), because that is the copy objdiff scored. The base may hold one
 function in several sections -- its code apart from its literal pools, see
 datasplit.py -- and the target was laid out the same way, so each stretch of
 a base section goes to the address of the target piece it was scored against.
+
+The words the CRO tables list are the loader's to fill in, so the file does not
+say what they refer to: a module holds zero there. The link gives each its real
+value -- an import has an address of its own too, see references.py -- which is
+compared with what the table says and only then put back to what the file holds.
+objdiff cannot see such a pointer, so this is the one check it gets.
 """
 
 import bisect
@@ -39,6 +45,7 @@ from .ctrtype import CRO
 from .datasplit import SPLIT_FROM, pool_section, split_sections_of
 from .elf import ELF, SHN_ABS, STT_FUNC, STT_OBJECT, ObjectSymbol, TargetReloc
 from .objdiff import base_objects, cut_pools, has_base, target_symbols
+from .references import Binaries, Image, Piece, Reference, References
 from .reloc import (
     ARM_BRANCHES,
     PC_BIAS,
@@ -49,7 +56,7 @@ from .reloc import (
     encode,
     read_base,
 )
-from .split import object_path, split_is_current
+from .split import IMPORTS_OBJECT, object_path, split_is_current
 from .util import (
     PipelineError,
     RelocationType,
@@ -57,7 +64,6 @@ from .util import (
     listing,
     posix,
     sanitize,
-    split_symbols,
     warn,
 )
 
@@ -104,6 +110,7 @@ class _Piece:
     data: bytearray
     segment: str
     owner: str
+    kind: str
     relocs: list[TargetReloc] = field(default_factory=list)
 
 
@@ -121,25 +128,22 @@ class _Place:
         return self.name or f'{self.addr:08x}.in-situ' + ('.thumb' if self.thumb else '')
 
 
-def _place_of(sym: Symbol) -> _Place:
-    code = sym.segment == '.text' and sym.mode in ('$a', '$t')
-    return _Place(sym.addr, code and sym.mode == '$t', code, sym.name)
-
-
 class _Selection:  # pylint: disable=too-many-instance-attributes
     """Chooses one binary's matching symbols and prepares them for the link."""
 
     def __init__(self, config: ProjectConfig, bin_name: str, base: BaseObject,
-                 scores: dict[str, set[str]]):
+                 scores: dict[str, set[str]], refs: References):
         binary = config.binaries[bin_name]
+        self.refs = refs
         self.base = base
         self.scores = scores
         self.module = isinstance(binary.binary, CRO)
+        # Tables that list nothing at all cannot say what a pointer should be.
+        self.listed = not self.module or bool(refs.image.pointers)
         self.base_addr = binary.base_addr
         # A module's data segment is not rebuilt (recreate.py).
         self.limit = binary.text_size if self.module else len(binary.data)
-        self.split = [s for s in split_symbols(config.symbols.get(bin_name, []),
-                                               len(binary.data)) if s.size]
+        self.split = refs.image.pieces
         self.starts = [s.addr for s in self.split]
 
         # Only an object with a section of its own in the base is scored alone.
@@ -161,6 +165,7 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
         self.places: dict[str, _Place] = {}
         self.used: dict[str, list[str]] = {'function': [], 'data': []}
         self.left: list[dict[str, str]] = []
+        self.wrong: list[_Wrong] = []
 
     def run(self):
         """Prepare everything objdiff scores at 100%."""
@@ -173,7 +178,7 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
     def _take(self, kind: str, name: str, find):
         try:
             places: dict[str, _Place] = {}
-            pieces = [self._piece(name, run, places) for run in _runs(find(name))]
+            pieces = [self._piece(kind, name, run, places) for run in _runs(find(name))]
         except _LeftOutError as e:
             self.left.append({'kind': kind, 'name': name, 'reason': e.reason,
                               'detail': e.detail})
@@ -223,9 +228,10 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
             offset += part.size
         return out
 
-    def _piece(self, owner: str, run: list[_Stretch], places: dict[str, _Place]) -> _Piece:
+    def _piece(self, kind: str, owner: str, run: list[_Stretch],
+               places: dict[str, _Place]) -> _Piece:
         """One unbroken run of a symbol's stretches, as an object to link."""
-        piece = _Piece(run[0].addr, bytearray(), self._segment(run), owner)
+        piece = _Piece(run[0].addr, bytearray(), self._segment(run), owner, kind)
         for stretch in run:
             self._fill(piece, stretch, places)
         return piece
@@ -246,16 +252,73 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
                 continue
             if offset < 0 or offset + size > stretch.size:
                 raise _LeftOutError('have a reference cut in two by the symbol CSV')
-            if self.module and rel.rtype in _POINTERS:
-                # The loader fills it in; the file holds zero.
+            if not self.listed and rel.rtype in _POINTERS:
                 piece.data[before + offset:before + offset + 4] = bytes(4)
                 continue
             code = content[offset:offset + size]
-            place, addend = self._resolve(rel, stretch.addr + offset, code)
+            site = stretch.addr + offset
+            if self.module and rel.rtype in _POINTERS and self._disagrees(piece, rel, site):
+                continue
+            place, addend = self._resolve(rel, site, code)
             if addend != rel.addend:
                 piece.data[before + offset:before + offset + size] = encode(rel.rtype, code, addend)
             places[place.label] = place
             piece.relocs.append(TargetReloc(before + offset, rel.rtype, place.label))
+
+    def _disagrees(self, piece: _Piece, rel: BaseReloc, site: int) -> bool:
+        """Whether a module's pointer is not the one the CRO tables have there.
+
+        In a function that is an error, noted for the end. Data keeps its
+        original bytes instead: a vtable of a class whose sources are not
+        finished commonly has slots that do not match yet. What cannot be told
+        either way is left to `_resolve`.
+        """
+        ref = self.refs.by_loc.get(site)
+        if site in self.refs.plain:
+            raise _LeftOutError('have a pointer into a binary that is missing')
+        if ref is None or not ref.table:
+            listed = 'a pointer at all'
+        elif rel.sym.kind == STT_SECTION or not rel.sym.name:
+            if not self._other_content(rel, ref):
+                return False
+            listed = ref.shown()
+        else:
+            place = self._named(rel, site)
+            if place is None or self._value(place, rel.addend) == ref.value:
+                return False
+            listed = ref.shown()
+        named = self.base.named_at(rel.sym.shndx, rel.reach()) \
+            if rel.sym.kind == STT_SECTION or not rel.sym.name else (rel.sym, rel.addend)
+        if named is None:
+            linked = f'{self.base.names[rel.sym.shndx]}+{rel.reach():#x}'
+        else:
+            linked = named[0].name + (f'+{named[1]:#x}' if named[1] else '')
+        inner = site - piece.addr
+        if piece.kind == 'data':
+            raise _LeftOutError('have a pointer other than the CRO tables do',
+                                f'+{inner:#x}: {linked}, not {listed}')
+        self.wrong.append(_Wrong(self.refs.image.location(site), piece.owner, inner,
+                                 linked, listed))
+        return True
+
+    def _other_content(self, rel: BaseReloc, ref: Reference) -> bool:
+        """Whether a reference through a section symbol is certainly not `ref`."""
+        named = self.base.named_at(rel.sym.shndx, rel.reach())
+        sym = self.recovery.csv.by_name.get(named[0].name) if named is not None else None
+        if named is not None and sym is not None:
+            place = self._place_of(sym)
+            inner = named[1] & ~1 if place.thumb else named[1]
+            return self._value(place, inner) != ref.value
+        if ref.symbol in self.refs.imports:
+            return True  # what is in a section of the source is in this module
+        if named is not None:
+            return False
+        # A string literal: compared through its NUL.
+        content, start = self.base.contents[rel.sym.shndx], rel.reach()
+        reach = ref.value - self.base_addr
+        end = content.find(b'\0', start) + 1 if content and start >= 0 else 0
+        relocated = any(self.base.relocs_between(rel.sym.shndx, start - 3, end)) if end else True
+        return not relocated and self.recovery.orig[reach:reach + end - start] != content[start:end]
 
     def _segment(self, run: list[_Stretch]) -> str:
         """The segment of the split objects a run replaces, which it must cover whole."""
@@ -273,6 +336,74 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
 
     # --- What the references mean ---
 
+    def _place_of(self, sym: Symbol) -> _Place:
+        """Where a symbol of this binary is linked."""
+        code = sym.segment == '.text' and sym.mode in ('$a', '$t')
+        where = self.refs.image.place(sym.addr, sym.segment == '.bss')
+        if where is None:
+            raise _LeftOutError('refer to a symbol outside every segment', sym.name)
+        return _Place(where[0], code and sym.mode == '$t', code, sym.name)
+
+    def _original_pointer(self, site: int) -> int | None:
+        """The binary offset the original's pointer at `site` holds, Thumb bit
+        included; None if it holds none, or one to another module."""
+        ref = self.refs.by_loc.get(site)
+        if ref is not None and ref.table:
+            return None if ref.symbol in self.refs.imports else ref.value - self.base_addr
+        if self.module:
+            return None
+        return struct.unpack_from('<I', self.recovery.orig, site)[0] - self.base_addr
+
+    def _named(self, rel: BaseReloc, site: int) -> _Place | None:
+        """What a relocation against a name means in this binary.
+
+        A name can be both a symbol here and one or more imports. Where the
+        original has a pointer, the meaning that agrees with it is taken; if
+        none does, the pointer is wrong, and `_disagrees` finds it so.
+        """
+        name = rel.sym.name
+        sym = self.recovery.csv.by_name.get(name)
+        ref = self.refs.by_loc.get(site)
+        if rel.rtype not in _POINTERS or ref is None or not ref.table:
+            sym = sym or self._stub(rel, site, name)
+            if sym is not None:
+                return self._place_of(sym)
+            return next(self._imported(name), None) if rel.rtype in _POINTERS else None
+        stub = self._stub(rel, site, name)
+        places = [self._place_of(s) for s in (sym, stub) if s is not None]
+        places += self._imported(name)
+        return next((p for p in places if self._value(p, rel.addend) == ref.value),
+                    places[0] if places else None)
+
+    def _value(self, place: _Place, addend: int) -> int:
+        return self.base_addr + place.addr + addend | place.thumb
+
+    def _imported(self, name: str) -> Iterator[_Place]:
+        """Every import a name can mean, at the address its module is given."""
+        tables = self.refs.image.tables
+        if tables is None:
+            return
+        modules = [m.name.obj for m in tables.import_module_table.obj]
+        exported = self.refs.exported(name)
+        if exported is not None:
+            modules = [exported[0], *(m for m in modules if m != exported[0])]
+        for module in modules:
+            image = self.refs.binaries.image(module)
+            if image is None:
+                continue
+            start = self.refs.range_of(module) - self.base_addr
+            label = f'{module}:{name}.in-situ'
+            if exported is not None and exported[0] == module:
+                where = image.segment_place(exported[1])
+                if where is not None:
+                    thumb = image.mode_at(where[0] & ~1, where[1]) == '$t'
+                    yield _Place(start + (where[0] & ~1 if thumb else where[0]), thumb, True,
+                                 label)
+            if name in image.names:
+                sym, _ = image.names[name]
+                code = sym.segment == '.text' and sym.mode in ('$a', '$t')
+                yield _Place(start + sym.addr, code and sym.mode == '$t', code, label)
+
     def _resolve(self, rel: BaseReloc, site: int, code: bytes) -> tuple[_Place, int]:
         """What a relocation at `site` is linked against, and with which addend."""
         if rel.rtype not in _BRANCH_RANGE and rel.rtype not in _POINTERS:
@@ -281,12 +412,11 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
         if rel.sym.kind == STT_SECTION or not rel.sym.name:
             place, addend = self._resolve_section(rel, site)
         else:
-            sym = (self.recovery.csv.by_name.get(rel.sym.name)
-                   or self._stub(rel, site, rel.sym.name))
-            if sym is None:
+            named = self._named(rel, site)
+            if named is None:
                 raise _LeftOutError('refer to a name that is not in the symbol CSV',
                                     rel.sym.name)
-            place, addend = _place_of(sym), rel.addend
+            place, addend = named, rel.addend
         if rel.rtype in _BRANCH_RANGE:
             return self._route(rel, site, code, place, addend)
         return place, addend
@@ -294,8 +424,8 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
     def _stub(self, rel: BaseReloc, site: int, name: str) -> Symbol | None:
         """The import stub or veneer by which the original reaches `name` at `site`."""
         if rel.rtype in _POINTERS:
-            reach = struct.unpack_from('<I', self.recovery.orig, site)[0] - self.base_addr
-            reach = (reach - rel.addend) & ~1
+            reach = self._original_pointer(site)
+            reach = None if reach is None else (reach - rel.addend) & ~1
         else:
             reach = self.recovery.branch_target(site, rel.rtype)
         return self.recovery.stub_for(name, reach) if reach is not None else None
@@ -311,16 +441,15 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
         named = self.base.named_at(rel.sym.shndx, rel.reach())
         sym = self.recovery.csv.by_name.get(named[0].name) if named is not None else None
         if named is not None and sym is not None:
-            place, inner = _place_of(sym), named[1]
+            place, inner = self._place_of(sym), named[1]
             if place.thumb and rel.rtype in _POINTERS:
                 inner &= ~1  # the linker adds the Thumb bit
             return place, inner - PC_BIAS.get(rel.rtype, 0)
         if named is not None:
             raise _LeftOutError('refer to a name that is not in the symbol CSV', named[0].name)
         if rel.rtype in _POINTERS:
-            value = struct.unpack_from('<I', self.recovery.orig, site)[0]
-            reach = value - self.base_addr
-            if reach >= 0 and self.recovery.same_referent(rel, reach):
+            reach = self._original_pointer(site)
+            if reach is not None and reach >= 0 and self.recovery.same_referent(rel, reach):
                 return _Place(reach, False, False), 0
         raise _LeftOutError("refer to unnamed data that could not be confirmed in the original",
                             where)
@@ -343,7 +472,7 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
             # A veneer of another shape is known by its name alone.
             stub = self._stub(rel, site, place.name)
             if stub is not None:
-                place, dest = _place_of(stub), stub.addr
+                place, dest = self._place_of(stub), stub.addr
         reach = dest - (site + bias)
         limit = _BRANCH_RANGE[rel.rtype]
         near = -limit <= reach < limit
@@ -414,7 +543,8 @@ def link_in_situ(folder: Path, bin_name: str, ld: Path, report: Path, output: Pa
     # The base link and the target have printed what there is to say already.
     with contextlib.redirect_stdout(io.StringIO()):
         config = ProjectConfig.load(folder, bin_name)
-    if not split_is_current(config, bin_name):
+    refs = References(Binaries(config), bin_name)
+    if not split_is_current(config, bin_name, refs):
         raise PipelineError(f"The split of {bin_name} is out of date; "
                             f"run '3dsd build . --in-situ' to redo it.")
     base_path = config.out_dir / 'objdiff_base' / bin_name
@@ -423,33 +553,43 @@ def link_in_situ(folder: Path, bin_name: str, ld: Path, report: Path, output: Pa
     if output.exists() and _read_summary(config, bin_name).get('key') == key:
         return 0
 
-    symbols = config.symbols.get(bin_name, [])
     data = config.binaries[bin_name].data
     chosen = None
     if scores is not None and has_base(base_path):
         base = read_base(base_path.read_bytes())
         if base is not None:
             with contextlib.redirect_stdout(io.StringIO()):
-                chosen = _Selection(config, bin_name, base, scores)
+                chosen = _Selection(config, bin_name, base, scores, refs)
             chosen.run()
+            if chosen.wrong:
+                output.unlink(missing_ok=True)
+                _print_wrong(config, bin_name, chosen.wrong)
+                return 1
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    objects = _write_objects(config, bin_name, [s for s in split_symbols(symbols, len(data))
-                                                if s.size], chosen)
+    objects = _write_objects(config, bin_name, refs, chosen)
     rsp = output.with_name(output.name + '.rsp')
     rsp.write_text(''.join(f'"{posix(o)}"\n' for o in objects))
     base_addr = config.binaries[bin_name].base_addr
+    # In code.bin .bss begins inside the file's last page, over its padding.
+    bss = [f'-Tbss={base_addr + refs.image.bss_start:#x}', '--no-check-sections']
     result = subprocess.run(
         [str(ld), '--entry=0', '--no-warn-mismatch', '--use-blx', '-T', str(_LINKER_LD),
          # A module starts at 0x180, which is no page boundary.
          '-z', 'max-page-size=4', '-z', 'common-page-size=4',
-         f'-Ttext-segment={base_addr:#x}', f'@{rsp}', '-o', str(output),
+         f'-Ttext-segment={base_addr:#x}', *(bss if refs.image.bss else []), f'@{rsp}',
+         '-o', str(output),
          '-Map', f'{output}.map'], capture_output=True, text=True, check=False)
     sys.stderr.write(result.stderr)
     if result.returncode != 0:
         output.unlink(missing_ok=True)
         return result.returncode
     _check_layout(output, base_addr, len(data))
+    wrong = _restore_words(output, refs, chosen)
+    if wrong:
+        output.unlink()
+        _print_wrong(config, bin_name, wrong)
+        return 1
 
     summary_path(config, bin_name).write_text(json.dumps({
         'key': key,
@@ -475,7 +615,7 @@ def _link_key(config: ProjectConfig, bin_name: str, base: Path, ld: Path,
     return h.hexdigest()
 
 
-def _write_objects(config: ProjectConfig, bin_name: str, split: list[Symbol],
+def _write_objects(config: ProjectConfig, bin_name: str, refs: References,
                    chosen: _Selection | None) -> list[Path]:
     """Every object to link, in address order, the compiled pieces written out.
 
@@ -486,35 +626,42 @@ def _write_objects(config: ProjectConfig, bin_name: str, split: list[Symbol],
     if work.exists():
         shutil.rmtree(work)
     folder = config.split_dir / bin_name
+    split = refs.image.pieces
+    rest = [object_path(folder, s) for s in refs.image.bss]
+    if refs.imports:
+        rest.append(folder / IMPORTS_OBJECT)
     if chosen is None:
-        return [object_path(folder, s) for s in split]
+        return [object_path(folder, s) for s in split] + rest
 
     work.mkdir(parents=True)
     pieces = {p.addr: p for p in chosen.pieces}
     objects = []
     defined: dict[str, tuple[int, bool]] = {}
-    until = 0
-    for sym in split:
-        if sym.addr < until:
-            continue  # replaced
+    for sym in refs.image.bss:
+        _define(defined, sym)
+    i = 0
+    while i < len(split):
+        sym = split[i]
         piece = pieces.get(sym.addr)
         if piece is None:
             objects.append(object_path(folder, sym))
-            defined[sym.name] = (sym.addr, sym.mode == '$t')
+            _define(defined, sym)
+            i += 1
             continue
-        until = piece.addr + len(piece.data)
-        # Named as the split object it stands in for.
-        code = piece.segment == '.text' and sym.mode != '$d'
-        thumb = code and sym.mode == '$t'
-        label = ObjectSymbol(sym.name, int(thumb), len(piece.data),
-                             STT_FUNC if code else STT_OBJECT)
+        # It defines whatever the split objects it stands in for do.
+        labels = []
+        while i < len(split) and split[i].addr < piece.addr + len(piece.data):
+            inside = split[i]
+            _define(defined, inside)
+            labels += _labels(inside, inside.addr - piece.addr, piece.segment)
+            i += 1
         objects.append(work / f'{sym.addr:08x}.o')
-        ELF.from_symbols(bytes(piece.data), piece.segment, [label],
+        ELF.from_symbols(bytes(piece.data), piece.segment, labels,
                          piece.relocs).write(objects[-1])
-        defined[sym.name] = (sym.addr, thumb)
+    objects += rest
 
-    # Whatever no object above defines at its CSV address: .bss, the other
-    # names of an address, labels inside a replaced pool, veneers, literals.
+    # Whatever no object above defines at its CSV address: the other names of
+    # an address, veneers, literals, imports under the names sources use.
     absolute = []
     for label, place in sorted(chosen.places.items()):
         if label in defined:
@@ -531,15 +678,102 @@ def _write_objects(config: ProjectConfig, bin_name: str, split: list[Symbol],
     return objects
 
 
-def _check_layout(linked: Path, base_addr: int, size: int):
-    """Fail if the linker did not lay the sections end to end from the base address."""
-    data = linked.read_bytes()
+def _define(defined: dict[str, tuple[int, bool]], sym: Piece):
+    """Note where a split object's names are."""
+    defined[sym.name] = (sym.addr, sym.thumb)
+    for label in sym.labels.values():
+        defined[label.name] = (sym.addr + label.offset, label.thumb)
+
+
+def _labels(sym: Piece, offset: int, segment: str) -> list[ObjectSymbol]:
+    """What a split object defines, for a compiled piece that has it at `offset`."""
+    code = segment == '.text' and sym.mode != '$d'
+    own, *others = sym.symbols()
+    return [ObjectSymbol(own.name, offset + (code and sym.thumb), sym.size,
+                         STT_FUNC if code else STT_OBJECT),
+            *(ObjectSymbol(x.name, offset + x.value, x.size, x.kind) for x in others)]
+
+
+@dataclass(frozen=True)
+class _Wrong:
+    """A pointer that did not link to what the CRO tables say."""
+    addr: int
+    owner: str | None  # the compiled symbol it is in; None for original bytes
+    inner: int         # its offset there
+    linked: str
+    listed: str
+
+
+def _restore_words(linked: Path, refs: References, chosen: _Selection | None) -> list[_Wrong]:
+    """Check the words the loader fills in, and put back what the file holds.
+
+    A word the linker gave another value than the tables call for is a wrong
+    pointer. It has to be found here: the file has the same bytes in the word
+    whatever it refers to.
+    """
+    wanted = refs.restored
+    if not wanted:
+        return []
+    out = bytearray(linked.read_bytes())
+    original = refs.image.binary.data
+    base_addr = refs.image.base
+    sections = [(addr, addr + size, off - addr) for kind, addr, off, size in _loaded(out) if kind]
+    starts = [s[0] for s in sections]
+    pieces = sorted(chosen.pieces, key=lambda p: p.addr) if chosen else []
+    wrong = []
+    for ref in wanted:
+        addr = base_addr + ref.loc
+        at = addr + sections[bisect.bisect_right(starts, addr) - 1][2]
+        have = struct.unpack_from('<I', out, at)[0]
+        if have == ref.value & 0xFFFFFFFF:
+            out[at:at + 4] = original[ref.loc:ref.loc + 4]
+            continue
+        i = bisect.bisect_right(pieces, ref.loc, key=lambda p: p.addr) - 1
+        piece = pieces[i] if i >= 0 and ref.loc < pieces[i].addr + len(pieces[i].data) else None
+        inner = ref.loc - piece.addr if piece else ref.loc
+        named = next((_shown(r.symbol) for r in piece.relocs if r.addr == inner),
+                     None) if piece else None
+        wrong.append(_Wrong(refs.image.location(ref.loc), piece.owner if piece else None, inner,
+                            named or f'the plain value {have:#x}', ref.shown()))
+    linked.write_bytes(out)
+    return wrong
+
+
+def _shown(label: str) -> str:
+    """A symbol as messages give it, without what makes a linker name unique."""
+    return label.partition('.in-situ')[0]
+
+
+def _print_wrong(config: ProjectConfig, bin_name: str, wrong: list[_Wrong]):
+    """Name every wrong pointer, what it refers to and what it should."""
+    with contextlib.redirect_stdout(io.StringIO()):
+        sources = _Sources(config, bin_name)
+    lines = [f"{w.addr:08x} {w.owner or 'original bytes'}, at +{w.inner:#x}: refers to {w.linked}, "
+             f"not {w.listed}" + (f", from source: {sources.of(w.owner)}" if w.owner else '')
+             for w in wrong]
+    print(f"  WRONG POINTERS: {bin_name}")
+    print(f"    {len(wrong):,} pointer(s) do not refer to what the CRO tables say. objdiff cannot "
+          f"see this:")
+    print('\n'.join(listing(lines, '      ', 500)))
+
+
+def _loaded(data: bytes | bytearray) -> list[tuple[bool, int, int, int]]:
+    """`(has bytes, address, file offset, size)` of each section in memory."""
     shoff = struct.unpack_from('<I', data, 0x20)[0]
     shnum = struct.unpack_from('<H', data, 0x30)[0]
-    expected = base_addr
+    found = []
     for i in range(shnum):
-        _, kind, flags, addr, _, length = struct.unpack_from('<6I', data, shoff + 0x28 * i)
-        if kind != 1 or not flags & 2 or not length:
+        _, kind, flags, addr, off, size = struct.unpack_from('<6I', data, shoff + 0x28 * i)
+        if flags & 2 and size:
+            found.append((kind == 1, addr, off, size))
+    return found
+
+
+def _check_layout(linked: Path, base_addr: int, size: int):
+    """Fail if the linker did not lay the sections end to end from the base address."""
+    expected = base_addr
+    for has_bytes, addr, _, length in _loaded(linked.read_bytes()):
+        if not has_bytes:
             continue
         if addr != expected:
             break
@@ -595,13 +829,14 @@ def print_mismatch(folder: Path, bin_name: str, original: bytes, built: bytes):
     with contextlib.redirect_stdout(io.StringIO()):
         config = ProjectConfig.load(folder, bin_name)
         sources = _Sources(config, bin_name)
+        image = Binaries(config).of(bin_name)
     binary = config.binaries[bin_name]
     # code.bin starts at its base address; a module's file offsets are its addresses.
     skip = binary.base_addr if isinstance(binary.binary, CRO) else 0
     if len(original) != len(built):
         print(f"    Size: {len(built):#x} bytes, not {len(original):#x}")
     compiled, plain = [], []
-    for addr, size, name, refs in _regions(config, bin_name):
+    for addr, size, name, refs in _regions(config, bin_name, image):
         ours, theirs = (b[skip + addr:skip + addr + size] for b in (built, original))
         if ours == theirs or (skip and addr >= binary.text_size):
             continue
@@ -609,8 +844,8 @@ def print_mismatch(folder: Path, bin_name: str, original: bytes, built: bytes):
                   min(len(ours), len(theirs)))
         line = f"{binary.base_addr + addr:08x} {name}, first at +{at:#x}"
         if refs is not None:
-            to = next((f' (a reference to {label})' for off, label in refs if off <= at < off + 4),
-                      '')
+            to = next((f' (a reference to {_shown(label)})' for off, label in refs
+                       if off <= at < off + 4), '')
             compiled.append(f"{line}{to}, from source: {sources.of(name)}")
         else:
             plain.append(f"{line}, from original bytes")
@@ -624,7 +859,8 @@ def print_mismatch(folder: Path, bin_name: str, original: bytes, built: bytes):
         print("    No symbol differs: the difference is outside the code.")
 
 
-def _regions(config: ProjectConfig, bin_name: str) -> Iterator[tuple[int, int, str, list | None]]:
+def _regions(config: ProjectConfig, bin_name: str,
+             image: Image) -> Iterator[tuple[int, int, str, list | None]]:
     """`(offset, size, symbol, references)` for each piece linked, in order.
 
     `references` is None for original bytes, else `[offset, symbol]` pairs.
@@ -632,9 +868,8 @@ def _regions(config: ProjectConfig, bin_name: str) -> Iterator[tuple[int, int, s
     pieces = {addr: rest
               for addr, *rest in _read_summary(config, bin_name).get('pieces', [])}
     until = 0
-    for sym in split_symbols(config.symbols.get(bin_name, []),
-                             len(config.binaries[bin_name].data)):
-        if sym.addr < until or not sym.size:
+    for sym in image.pieces:
+        if sym.addr < until:
             continue
         if sym.addr in pieces:
             size, name, refs = pieces[sym.addr]

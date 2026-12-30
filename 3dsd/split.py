@@ -1,5 +1,12 @@
-"""Splitting original binaries into one relocatable object per symbol."""
+"""Splitting original binaries into one relocatable object per symbol.
 
+Each object holds a symbol's original bytes, with the references in them that
+are known (references.py) written as relocations. The symbols of .bss have an
+object each too, of the right size and with no bytes. What a binary imports is
+defined in one more object, `.imports.o`.
+"""
+
+import bisect
 import hashlib
 import os
 import shutil
@@ -7,9 +14,14 @@ from pathlib import Path
 
 from .config import ProjectConfig
 from .ctrtype import CTRBinary
-from .elf import ELF
-from .layout import SYMBOLS_DIR
-from .util import PipelineError, Symbol, split_symbols
+from .elf import ELF, TargetReloc
+from .layout import RELOCS_DIR
+from .references import Binaries, Piece, Reference, References
+from .reloc import encode
+from .util import PipelineError, Symbol, listing, split_symbols, warn
+
+#: The object that defines what a binary imports.
+IMPORTS_OBJECT = '.imports.o'
 
 
 def _short_path(split_dir: Path, sym: Symbol) -> Path:
@@ -27,12 +39,19 @@ def object_path(split_dir: Path, sym: Symbol) -> Path:
     return path if os.path.exists(path) else _short_path(split_dir, sym)
 
 
-def _write_object(split_dir: Path, sym: Symbol, data: bytes) -> Path:
+def _write_object(split_dir: Path, sym: Piece, data: bytes, refs: list[Reference]) -> Path:
     """Write a symbol's split object, shortening its file name if refused.
 
     The symbol inside keeps its full name either way.
     """
-    elf = ELF.from_bytes_single(data, sym)
+    code = bytearray(data)
+    relocs = []
+    for ref in refs:
+        at = ref.loc - sym.addr
+        code[at:at + 4] = encode(ref.rtype, code[at:at + 4], ref.addend)
+        relocs.append(TargetReloc(at, ref.rtype, ref.symbol))
+    elf = ELF.from_symbols(bytes(code), sym.segment, sym.symbols(), relocs, sym.mode,
+                           0 if data else sym.size)
     path = split_dir / f'{sym.name}.o'
     try:
         elf.write(path)
@@ -47,43 +66,53 @@ def _write_object(split_dir: Path, sym: Symbol, data: bytes) -> Path:
 
 
 def split_binary(binary: CTRBinary, split_dir: Path,
-                 symbols: list[Symbol], progress: bool = True) -> list[tuple[int, Path]]:
-    """Split a binary into per-symbol ELF object files."""
+                 symbols: list[Symbol], progress: bool = True,
+                 refs: References | None = None) -> list[tuple[int, Path]]:
+    """Split a binary into per-symbol ELF object files.
+
+    With `refs` the pieces are the ones it cuts, with their relocations, .bss
+    and the imports; without, plain bytes.
+    """
     data = binary.data
-    pieces = list(split_symbols(symbols, len(data)))
+    pieces = refs.image.pieces if refs else [Piece(s, False)
+                                             for s in split_symbols(symbols, len(data)) if s.size]
+    found = refs.found if refs else []
     step = max(1, len(pieces) // 100)
     splat = []
     for i, sym in enumerate(pieces):
         if progress and i % step == 0:
             print(f"  [SPLIT] {100 * i / len(pieces):.1f}%")
-        o_file = _write_object(split_dir, sym, data[sym.addr:sym.addr + sym.size])
+        first = bisect.bisect_left(found, sym.addr, key=lambda r: r.loc)
+        last = bisect.bisect_left(found, sym.end, first, key=lambda r: r.loc)
+        o_file = _write_object(split_dir, sym, data[sym.addr:sym.end], found[first:last])
         splat.append((sym.addr, o_file))
 
     total = sum(sym.size for sym in pieces)
     if total != len(data):
         raise RuntimeError(f"Split size mismatch! Expected {len(data)}, got {total}")
 
+    if refs:
+        splat += [(sym.addr, _write_object(split_dir, sym, b'', [])) for sym in refs.image.bss]
+        if refs.imports:
+            ELF.from_symbols(b'', '.text', list(refs.imports.values()),
+                             []).write(split_dir / IMPORTS_OBJECT)
     if progress:
         print(f"  [SPLIT] 100% ({len(splat)} objects)")
     return splat
 
 
 #: Changed whenever the split itself does, so an older one is redone.
-_SPLIT_FORMAT = b'2'
+_SPLIT_FORMAT = b'3'
 
 
-def _split_key(binary: CTRBinary, csv_file: Path) -> str:
+def _split_key(refs: References) -> str:
     """Content hash of every input the split output depends on.
 
     Hashing rather than comparing mtimes: a CSV copied in from elsewhere keeps
     its original timestamp and can be older than the stamp while having
     completely different contents.
     """
-    h = hashlib.sha256(_SPLIT_FORMAT)
-    h.update(binary.data)
-    if csv_file.exists():
-        h.update(csv_file.read_bytes())
-    return h.hexdigest()
+    return hashlib.sha256(_SPLIT_FORMAT + refs.key().encode()).hexdigest()
 
 
 def split_stamp(config: ProjectConfig, name: str) -> Path:
@@ -91,22 +120,21 @@ def split_stamp(config: ProjectConfig, name: str) -> Path:
     return config.split_dir / name / '.split_stamp'
 
 
-def split_is_current(config: ProjectConfig, name: str) -> bool:
-    """Whether a binary's split was made from the current original and CSV."""
+def split_is_current(config: ProjectConfig, name: str, refs: References) -> bool:
+    """Whether a binary's split was made from what there is now."""
     stamp = split_stamp(config, name)
-    key = _split_key(config.binaries[name], config.working_dir / SYMBOLS_DIR / f'{name}.csv')
-    return stamp.exists() and stamp.read_text().strip() == key
+    return stamp.exists() and stamp.read_text().strip() == _split_key(refs)
 
 
 def run_split(config: ProjectConfig, progress: bool = True):
     """Split all binaries in the project."""
-    sym_dir = config.working_dir / SYMBOLS_DIR
+    binaries = Binaries(config)
     for name, binary in config.binaries.items():
         split_dir = config.split_dir / name
-        stamp = split_stamp(config, name)
-        if split_is_current(config, name):
+        refs = References(binaries, name)
+        if split_is_current(config, name, refs):
             if progress:
-                print(f"  {name}: up to date")
+                print(f"  {name}: up to date, {refs.summary()}")
             continue
 
         # Start from an empty directory. Objects are named after their symbol,
@@ -117,7 +145,24 @@ def run_split(config: ProjectConfig, progress: bool = True):
         split_dir.mkdir(parents=True, exist_ok=True)
 
         print(f"Splitting {name}...")
-        symbols = config.symbols.get(name, [])
-        split_binary(binary, split_dir, symbols, progress)
-        stamp.write_text(_split_key(binary, sym_dir / f'{name}.csv'))
+        split_binary(binary, split_dir, config.symbols.get(name, []), progress, refs)
+        split_stamp(config, name).write_text(_split_key(refs))
+        refs.report()
+        print(f"  {name}: {refs.summary()}")
+    if binaries.missing:
+        warn("some imports have no symbol to be named after, and are kept as addresses:",
+             listing([f'{module}: {why}' for module, why in sorted(binaries.missing.items())],
+                     '    ', 10))
+    _check_strays(config)
     print("Split complete.")
+
+
+def _check_strays(config: ProjectConfig):
+    """Warn about a CSV in relocs/ that belongs to no binary, and so does nothing."""
+    folder = config.working_dir / RELOCS_DIR
+    known = {p.name for p in config.originals}
+    strays = sorted(f.name for f in (folder.iterdir() if folder.is_dir() else [])
+                    if f.is_file() and not f.name.startswith('.') and f.stem not in known)
+    if strays:
+        warn(f"{RELOCS_DIR}/ has files that belong to no binary in orig/:",
+             listing(strays, '    ', 10))
