@@ -1,6 +1,7 @@
 """Splitting original binaries into one relocatable object per symbol."""
 
 import hashlib
+import os
 import shutil
 from pathlib import Path
 
@@ -8,7 +9,41 @@ from .config import ProjectConfig
 from .ctrtype import CTRBinary
 from .elf import ELF
 from .layout import SYMBOLS_DIR
-from .util import Symbol, split_symbols
+from .util import PipelineError, Symbol, split_symbols
+
+
+def _short_path(split_dir: Path, sym: Symbol) -> Path:
+    """Where a split object goes when the system refuses its symbol's full name.
+
+    The address tells apart names that start the same.
+    """
+    return split_dir / f'{sym.name[:40]}~{sym.addr:08x}.o'
+
+
+def object_path(split_dir: Path, sym: Symbol) -> Path:
+    """The split object written for a symbol, under its full name or a short one."""
+    path = split_dir / f'{sym.name}.o'
+    # Not Path.exists(), which raises on a name too long in older Pythons.
+    return path if os.path.exists(path) else _short_path(split_dir, sym)
+
+
+def _write_object(split_dir: Path, sym: Symbol, data: bytes) -> Path:
+    """Write a symbol's split object, shortening its file name if refused.
+
+    The symbol inside keeps its full name either way.
+    """
+    elf = ELF.from_bytes_single(data, sym)
+    path = split_dir / f'{sym.name}.o'
+    try:
+        elf.write(path)
+    except OSError:
+        path = _short_path(split_dir, sym)
+        try:
+            elf.write(path)
+        except OSError as e:
+            raise PipelineError(f"Cannot write the split object of {sym.name}: "
+                                f"{e.strerror or e}\n  {path.absolute()}") from e
+    return path
 
 
 def split_binary(binary: CTRBinary, split_dir: Path,
@@ -21,8 +56,7 @@ def split_binary(binary: CTRBinary, split_dir: Path,
     for i, sym in enumerate(pieces):
         if progress and i % step == 0:
             print(f"  [SPLIT] {100 * i / len(pieces):.1f}%")
-        o_file = split_dir / f'{sym.name}.o'
-        ELF.from_bytes_single(data[sym.addr:sym.addr + sym.size], sym).write(o_file)
+        o_file = _write_object(split_dir, sym, data[sym.addr:sym.addr + sym.size])
         splat.append((sym.addr, o_file))
 
     total = sum(sym.size for sym in pieces)
