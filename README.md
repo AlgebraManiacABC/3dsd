@@ -527,9 +527,10 @@ mismatch names it, its source file and the reference that differs.
 
 The pointers in a module are zero in the file, for the loader to fill in, so
 objdiff cannot compare them. `--in-situ` does, with the CRO tables: a compiled
-function with a pointer to something else fails the build. A data object with one,
-such as a vtable whose class is not finished, is left as original bytes and listed
-in the summary. A module's `.data` is not rebuilt from source, so pointers in it
+function or data object with a pointer to something else fails the build, and
+every such pointer is named. In a vtable that is commonly an override the source
+does not declare, or a function the module's symbol CSV does not name yet.
+A module's `.data` is not rebuilt from source, so pointers in it
 are not checked.
 
 Without `objdiff-cli` there are no scores, and only original bytes are used. The

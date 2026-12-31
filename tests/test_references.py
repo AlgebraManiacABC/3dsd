@@ -7,7 +7,6 @@ See test_multi_version.py for the toolchain this needs.
 """
 
 import importlib
-import json
 import re
 import struct
 import subprocess
@@ -673,13 +672,13 @@ class Pointers(ReferenceProject):
 
     def test_wrong_pointer_in_data(self):
         self.source('MTable', self.table('MLeaf, MLeaf'), 'Mod.cro')
-        out = self.run_3dsd('build', '.', '--in-situ')
+        out = self.run_3dsd('build', '.', '--in-situ', ok=False)
+        self.assertIn('WRONG POINTERS: Mod.cro', out)
+        self.assertRegex(out, r'MTable, at \+0x4: refers to MLeaf, not MThumb')
+        self.assertIn('src/Mod.cro/MTable.c', out)
+        self.source('MTable', self.table('MLeaf, MThumb'), 'Mod.cro')
+        self.run_3dsd('build', '.', '--in-situ')
         self.assert_rebuilt('Mod.cro')
-        self.assertIn('have a pointer other than the CRO tables do (1)', out)
-        self.assertEqual([(x['name'], x['detail']) for x in self.summary('Mod.cro')['left']],
-                         [('MTable', '+0x4: MLeaf, not MThumb')])
-        self.assertEqual(json.loads((self.root / 'link/Mod.cro.in-situ.json').read_text())['data'],
-                         [])
 
 
 if __name__ == '__main__':

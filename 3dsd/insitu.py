@@ -110,7 +110,6 @@ class _Piece:
     data: bytearray
     segment: str
     owner: str
-    kind: str
     relocs: list[TargetReloc] = field(default_factory=list)
 
 
@@ -178,7 +177,7 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
     def _take(self, kind: str, name: str, find):
         try:
             places: dict[str, _Place] = {}
-            pieces = [self._piece(kind, name, run, places) for run in _runs(find(name))]
+            pieces = [self._piece(name, run, places) for run in _runs(find(name))]
         except _LeftOutError as e:
             self.left.append({'kind': kind, 'name': name, 'reason': e.reason,
                               'detail': e.detail})
@@ -228,10 +227,9 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
             offset += part.size
         return out
 
-    def _piece(self, kind: str, owner: str, run: list[_Stretch],
-               places: dict[str, _Place]) -> _Piece:
+    def _piece(self, owner: str, run: list[_Stretch], places: dict[str, _Place]) -> _Piece:
         """One unbroken run of a symbol's stretches, as an object to link."""
-        piece = _Piece(run[0].addr, bytearray(), self._segment(run), owner, kind)
+        piece = _Piece(run[0].addr, bytearray(), self._segment(run), owner)
         for stretch in run:
             self._fill(piece, stretch, places)
         return piece
@@ -268,10 +266,8 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
     def _disagrees(self, piece: _Piece, rel: BaseReloc, site: int) -> bool:
         """Whether a module's pointer is not the one the CRO tables have there.
 
-        In a function that is an error, noted for the end. Data keeps its
-        original bytes instead: a vtable of a class whose sources are not
-        finished commonly has slots that do not match yet. What cannot be told
-        either way is left to `_resolve`.
+        That is an error, noted for the end so that all are named at once. What
+        cannot be told either way is left to `_resolve`.
         """
         ref = self.refs.by_loc.get(site)
         if site in self.refs.plain:
@@ -294,9 +290,6 @@ class _Selection:  # pylint: disable=too-many-instance-attributes
         else:
             linked = named[0].name + (f'+{named[1]:#x}' if named[1] else '')
         inner = site - piece.addr
-        if piece.kind == 'data':
-            raise _LeftOutError('have a pointer other than the CRO tables do',
-                                f'+{inner:#x}: {linked}, not {listed}')
         self.wrong.append(_Wrong(self.refs.image.location(site), piece.owner, inner,
                                  linked, listed))
         return True
@@ -754,7 +747,7 @@ def _print_wrong(config: ProjectConfig, bin_name: str, wrong: list[_Wrong]):
     print(f"  WRONG POINTERS: {bin_name}")
     print(f"    {len(wrong):,} pointer(s) do not refer to what the CRO tables say. objdiff cannot "
           f"see this:")
-    print('\n'.join(listing(lines, '      ', 500)))
+    print('\n'.join(f'      {line}' for line in lines))
 
 
 def _loaded(data: bytes | bytearray) -> list[tuple[bool, int, int, int]]:
