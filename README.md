@@ -26,8 +26,9 @@ ALL work done in Claude Code using Opus 4.6 and Fable 5 models.
 
 ```
 myproject/
-├── orig/           original binaries (code.bin, *.cro, exheader)
+├── orig/           original binaries (code.bin, *.cro, static.crs, exheader)
 ├── symbols/        one CSV per binary: code.bin.csv, ModuleX.cro.csv ...
+├── relocs/         optional; known references, one CSV per binary: code.bin.csv ...
 ├── src/
 │   └── code.bin/   sources for that binary (any folder structure below)
 ├── include/        optional; added as -Iinclude to every source
@@ -122,6 +123,49 @@ percentage. The split and the relink are unaffected — the final binary is
 still byte-perfect. Note that objdiff measures data by section size, so
 discounting only moves the code figures; `std` entries in `.rodata` still show
 up in the data total.
+
+### References
+
+The split objects of `--in-situ` hold original bytes, with every known reference
+written as a relocation against a symbol, so that they can be linked at other
+addresses. 3dsd never guesses that a number is a pointer. References come from:
+
+- **The CRO tables**, which list every pointer in a module and all it imports.
+  `static.crs` lists those in `code.bin` that point into modules. An import is
+  named from the other binary's symbol CSV, as `<module>:<name>` or
+  `|static|:<name>`, so it never binds to the module's own symbol of that name.
+  If the other binary is not there, it stays a plain address, with a warning.
+- **`relocs/<binary>.csv`**, optional, for everything else: the pointers inside
+  `code.bin`, and branches.
+
+```
+Location,Type,Target,Addend
+008f7794,ABS32,_ZN5AcNpcD1Ev,0
+```
+
+`Location` is as in the symbol CSV and `Target` is a name from it. `Addend` is
+the distance from the target: hex, may be negative, 0 if blank. Leave out the
+Thumb bit and the processor's 8- or 4-byte branch offset; 3dsd adds both.
+
+| Type       | What is at the location                            |
+|------------|----------------------------------------------------|
+| `ABS32`    | a pointer                                          |
+| `REL32`    | a distance from the word itself                    |
+| `CALL`     | an ARM `bl` or `blx` without a condition           |
+| `JUMP24`   | an ARM `b`, or a `bl` with a condition             |
+| `THM_CALL` | a Thumb `bl` or `blx`                              |
+| `NONE`     | not a reference; ignored, with a warning           |
+
+Every row is checked against the original bytes. A wrong value, an unknown
+target or type, a row that repeats or overlaps another, and one that contradicts
+a CRO table are errors, and each is named.
+
+A module's symbol CSV gives `.text`, `.rodata` and `.data` as file offsets.
+`.bss`, which is not in the file, starts at `80000000`, where Ghidra's CTRLoader
+puts it.
+
+The split prints each binary's references by source, and how many it had to leave
+as plain bytes.
 
 ## Compiler & tools setup
 
@@ -480,6 +524,14 @@ what came from source and lists the matching functions left out, with the reason
 
 If a function that objdiff scores at 100% still links to different bytes, the
 mismatch names it, its source file and the reference that differs.
+
+The pointers in a module are zero in the file, for the loader to fill in, so
+objdiff cannot compare them. `--in-situ` does, with the CRO tables: a compiled
+function or data object with a pointer to something else fails the build, and
+every such pointer is named. In a vtable that is commonly an override the source
+does not declare, or a function the module's symbol CSV does not name yet.
+A module's `.data` is not rebuilt from source, so pointers in it
+are not checked.
 
 Without `objdiff-cli` there are no scores, and only original bytes are used. The
 option is off by default because it costs a split and a link of every symbol in

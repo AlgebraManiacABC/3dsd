@@ -106,8 +106,33 @@ def link(source: str, base: int) -> tuple[bytes, dict[str, tuple[int, int]]]:
         return (tmp / 'a.bin').read_bytes(), found
 
 
+class InSituProject(ProjectTest):
+    """Helpers to give a project originals and assembly sources."""
+
+    def original(self, name: str, content: bytes, csv: list[tuple[int, str, str, int, str]]):
+        (self.root / 'orig').mkdir(exist_ok=True)
+        (self.root / 'orig' / name).write_bytes(content)
+        self.write(f'symbols/{name}.csv', 'Location,Name,Mode,Size,Segment\n' + ''.join(
+            f'{a:08x},{n},{m},{s:08x},"{g}"\n' for a, n, m, s, g in csv))
+
+    def source(self, name: str, text: str, folder: str = 'code.bin'):
+        """A source file holding assembly, in sections of its own."""
+        text = f'.section .text.{name}, "ax"\n{text}'
+        if '.LText' in text:
+            text += STRING
+        lines = ''.join(json.dumps(line + '\n') + '\n' for line in text.splitlines())
+        self.write(f'src/{folder}/{name}.c', f'asm({lines});\n')
+
+    def summary(self, name: str = 'code.bin') -> dict:
+        return json.loads((self.root / f'link/{name}.in-situ.json').read_text())
+
+    def assert_rebuilt(self, name: str = 'code.bin'):
+        self.assertEqual((self.root / 'out' / name).read_bytes(),
+                         (self.root / 'orig' / name).read_bytes())
+
+
 @unittest.skipUnless(GCC and OBJDIFF, 'needs arm-none-eabi-gcc and objdiff-cli')
-class InSitu(ProjectTest):
+class InSitu(InSituProject):
     """One project, whose sources each test chooses."""
 
     def setUp(self):
@@ -136,20 +161,6 @@ class InSitu(ProjectTest):
         # Page padding follows .data in the file, past where .bss begins.
         self.original('code.bin', code + bytes(64), csv)
 
-    def original(self, name: str, content: bytes, csv: list[tuple[int, str, str, int, str]]):
-        (self.root / 'orig').mkdir(exist_ok=True)
-        (self.root / 'orig' / name).write_bytes(content)
-        self.write(f'symbols/{name}.csv', 'Location,Name,Mode,Size,Segment\n' + ''.join(
-            f'{a:08x},{n},{m},{s:08x},"{g}"\n' for a, n, m, s, g in csv))
-
-    def source(self, name: str, text: str, folder: str = 'code.bin'):
-        """A source file holding assembly, in sections of its own."""
-        text = f'.section .text.{name}, "ax"\n{text}'
-        if '.LText' in text:
-            text += STRING
-        lines = ''.join(json.dumps(line + '\n') + '\n' for line in text.splitlines())
-        self.write(f'src/{folder}/{name}.c', f'asm({lines});\n')
-
     def sources(self):
         """Matching sources for everything, and the table."""
         for name, text in FUNCTIONS.items():
@@ -174,13 +185,6 @@ class InSitu(ProjectTest):
         cli.chmod(0o755)
         with self.only_objdiff_in_tools():
             yield
-
-    def summary(self, name: str = 'code.bin') -> dict:
-        return json.loads((self.root / f'link/{name}.in-situ.json').read_text())
-
-    def assert_rebuilt(self, name: str = 'code.bin'):
-        self.assertEqual((self.root / 'out' / name).read_bytes(),
-                         (self.root / 'orig' / name).read_bytes())
 
     def test_everything_from_source(self):
         self.sources()

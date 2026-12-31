@@ -25,6 +25,7 @@ from pathlib import Path
 
 from .config import INCLUDE_DIR, ProjectConfig
 from .layout import SYMBOLS_DIR, config_file
+from .references import relocs_file
 from .split import split_stamp
 from .util import posix
 
@@ -210,7 +211,9 @@ class _NinjaWriter:
         config = self.config
         linked = self.rel(config.link_dir / f'{bin_name}_linked')
         report = self.rel(config.out_dir / 'report.json')
+        relocs = relocs_file(config, bin_name)
         inputs = [report, self.rel(split_stamp(config, bin_name)), *self.config_inputs(),
+                  *([self.rel(relocs)] if relocs.is_file() else []),
                   self.rel(_LINKER_LD), self.rel(config.ld_path())]
         self.emit(f'build {_escape_ninja(linked)}: link_in_situ {_escape_ninja(base_elf)}'
                   f' | {_escape_all(inputs)}',
@@ -310,6 +313,10 @@ def manifest_header(config: ProjectConfig, in_situ: bool) -> str:
                         for s in srcs)
         files += [config.rel(f) for f in _config_files(config)]
         files += [config.rel(f) for f in config.settings.folders if (f / INCLUDE_DIR).is_dir()]
+    files += [config.rel(f) for f in sorted(config.originals)]  # static.crs may come and go
+    if in_situ:  # each is an input of its binary's link
+        files += [config.rel(f) for b in sorted(config.binaries)
+                  if (f := relocs_file(config, b)).is_file()]
     digest = hashlib.sha1('\n'.join(files).encode()).hexdigest()[:16]
     return (f'# 3dsd manifest v5 in-situ={int(in_situ)} '
             f'binary={config.single_binary or "*"} sources={digest}')

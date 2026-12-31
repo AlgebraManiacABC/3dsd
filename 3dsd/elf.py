@@ -159,14 +159,16 @@ class ELF:
     """A single-section relocatable object.
 
     The split writes one per symbol: its original bytes in a section named
-    after its segment, with a mapping symbol (`$a`/`$t`/`$d`) and one global.
+    after its segment, with a mapping symbol (`$a`/`$t`/`$d`) and one global,
+    plus any labels inside it and relocations that references.py gives.
     The in-situ link (insitu.py) writes one per piece of compiled code.
     """
 
     def __init__(self, data: bytes, segment: str, strtab_bytes: bytes,
                  local_syms: list[SymbolTableEntry], global_syms: list[SymbolTableEntry],
-                 relocs: list[tuple[int, int]] | None = None):
+                 relocs: list[tuple[int, int]] | None = None, zeros: int = 0):
         self.data = data
+        self.zeros = zeros  # the size of a .bss section, which has no data
         self.segment = segment
         self.strtab_bytes = strtab_bytes
         self.local_syms = local_syms
@@ -174,38 +176,30 @@ class ELF:
         self.relocs = relocs or []   # (r_offset, r_info)
 
     @classmethod
-    def from_symbols(cls, data: bytes, segment: str, symbols: list["ObjectSymbol"],
-                     relocs: list["TargetReloc"]) -> "ELF":
+    def from_symbols(cls, data: bytes, segment: str, symbols: list["ObjectSymbol"],  # pylint: disable=too-many-arguments,too-many-positional-arguments
+                     relocs: list["TargetReloc"], mode: str = '', zeros: int = 0) -> "ELF":
         """An object defining `symbols`, its bytes relocated by `relocs`.
 
         A relocation's `addr` is its offset in `data`. A name `relocs` refer to
-        and `symbols` do not define is left undefined, for the linker.
+        and `symbols` do not define is left undefined, for the linker. `mode`
+        adds a mapping symbol at the start.
         """
         known = {s.name for s in symbols}
         undefined = [n for n in dict.fromkeys(r.symbol for r in relocs) if n not in known]
         strtab = bytearray(b'\x00')
+        local = []
+        if mode:
+            local.append(SymbolTableEntry(len(strtab), 0, 0, 0x0, 0x0, 1))
+            strtab += mode.encode('utf-8') + b'\x00'
         entries = []
         index = {}
         for sym in [*symbols, *(ObjectSymbol(n, 0, 0, 0, SHN_UNDEF) for n in undefined)]:
-            index.setdefault(sym.name, len(entries) + 1)
+            index.setdefault(sym.name, len(local) + len(entries) + 1)
             entries.append(SymbolTableEntry(len(strtab), sym.value, sym.size,
                                             _STB_GLOBAL_NOTYPE | sym.kind, 0, sym.shndx))
             strtab += sym.name.encode('utf-8') + b'\x00'
-        return cls(data, segment, bytes(strtab), [], entries,
-                   [(r.addr, index[r.symbol] << 8 | r.rtype) for r in relocs])
-
-    @classmethod
-    def from_bytes_single(cls, b: bytes, symbol: Symbol) -> "ELF":
-        """Wrap original bytes as an object defining the one global `symbol`."""
-        local_strtab = bytearray(b'\x00')
-        global_strtab = bytearray()
-        local_syms = [SymbolTableEntry(len(local_strtab), 0, 0, 0x0, 0x0, 1)]
-        local_strtab += symbol.mode.encode('utf-8') + b'\x00'
-        thumb = 1 if symbol.mode == '$t' else 0
-        global_syms = [SymbolTableEntry(len(global_strtab) + len(local_strtab),
-                                        thumb, len(b), 0x12, 0, 1)]
-        global_strtab += symbol.name.encode('utf-8') + b'\x00'
-        return cls(b, symbol.segment, local_strtab + global_strtab, local_syms, global_syms)
+        return cls(data, segment, bytes(strtab), local, entries,
+                   [(r.addr, index[r.symbol] << 8 | r.rtype) for r in relocs], zeros)
 
     def write(self, o_file: Path):
         """Write a relocatable ELF holding this one section and its symbols."""
@@ -249,7 +243,7 @@ class ELF:
         SectionHeaderEntry(0, 0, 0, 0, 0, 0, 0, 0, 0, 0).write(writer)
         sh_type, sh_flags = _SECTION_FLAGS.get(self.segment, _DEFAULT_SECTION_FLAGS)
         SectionHeaderEntry(text_name_off, sh_type, sh_flags, 0, text_off,
-                           len(self.data), 0, 0, 0, 1).write(writer)
+                           self.zeros or len(self.data), 0, 0, 0, 1).write(writer)
         if has_syms:
             SectionHeaderEntry(symtab_name_off, SectionHeaderType.SHT_SYMTAB, 0, 0,
                                symtab_off, strtab_off - symtab_off, 3,

@@ -18,6 +18,8 @@ OLD_CONFIG_FILE = 'cc.yaml'
 
 ORIG_DIR = 'orig'
 SYMBOLS_DIR = 'symbols'
+#: Optional: references the binaries' own tables do not give (references.py).
+RELOCS_DIR = 'relocs'
 VERSIONS_DIR = 'versions'
 
 

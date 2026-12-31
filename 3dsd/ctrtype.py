@@ -241,25 +241,59 @@ class ImportModuleTableEntry:
         self.anon.write(writer)
 
 
-class CRORelocationEntry:
-    """A CRO relocation: target, type and seven bytes of type-specific data."""
+@dataclasses.dataclass(frozen=True)
+class InternalRelocationEntry:
+    """A pointer from one segment of a CRO into another, or into the same one.
 
-    def __init__(self, seg_off: SegmentOffset, rel_type: RelocationType, misc):
-        self.seg_off = seg_off
-        self.type = rel_type
-        self.misc = misc
+    The word at `seg_off` is to hold the address of segment `segment` plus
+    `addend`. A function's Thumb bit is part of the addend.
+    """
+    seg_off: SegmentOffset
+    type: RelocationType
+    segment: int
+    padding: bytes
+    addend: int
 
     @classmethod
-    def from_reader(cls, reader: BinaryReader) -> "CRORelocationEntry":
-        seg_off = SegmentOffset.from_reader(reader)
-        rel_type = RelocationType(reader.read_u8())
-        misc = reader.read_bytes(7)
-        return cls(seg_off, rel_type, misc)
+    def from_reader(cls, reader: BinaryReader) -> "InternalRelocationEntry":
+        return cls(SegmentOffset.from_reader(reader), RelocationType(reader.read_u8()),
+                   reader.read_u8(), reader.read_bytes(2), reader.read_u32())
 
     def write(self, writer: BinaryWriter):
         self.seg_off.write(writer)
         writer.write_u8(self.type.value)
-        writer.write_bytes(self.misc)
+        writer.write_u8(self.segment)
+        writer.write_bytes(self.padding)
+        writer.write_u32(self.addend)
+
+
+@dataclasses.dataclass(frozen=True)
+class ImportRelocationEntry:
+    """One place an import is used: the word at `seg_off` is to hold its address
+    plus `addend`.
+
+    The places of one import follow each other in the table, and `last` marks
+    the final one.
+    """
+    seg_off: SegmentOffset
+    type: RelocationType
+    last: int
+    resolved: int
+    padding: bytes
+    addend: int
+
+    @classmethod
+    def from_reader(cls, reader: BinaryReader) -> "ImportRelocationEntry":
+        return cls(SegmentOffset.from_reader(reader), RelocationType(reader.read_u8()),
+                   reader.read_u8(), reader.read_u8(), reader.read_bytes(1), reader.read_u32())
+
+    def write(self, writer: BinaryWriter):
+        self.seg_off.write(writer)
+        writer.write_u8(self.type.value)
+        writer.write_u8(self.last)
+        writer.write_u8(self.resolved)
+        writer.write_bytes(self.padding)
+        writer.write_u32(self.addend)
 
 
 class NamedImportTableEntry:
@@ -332,6 +366,25 @@ class UnknownRelocationInfo:
         self.seg_off.write(writer)
 
 
+@dataclasses.dataclass(frozen=True)
+class Import:
+    """Something a CRO takes from another module, and every place it is used.
+
+    It is known by exactly one of `name` (an exported name, from whichever
+    module exports it), `index` (into `module`'s indexed exports) and `target`
+    (an offset into one of `module`'s segments, Thumb bit included).
+    """
+    uses: list[ImportRelocationEntry]
+    module: str | None = None
+    name: str | None = None
+    index: int | None = None
+    target: SegmentOffset | None = None
+
+
+#: The module name `static.crs` gives code.bin.
+STATIC_MODULE = '|static|'
+
+
 # How each CRO header table is read, in header order. A factory reads one list
 # element; the three string kinds are handled by `_read_table`.
 _BYTES, _STR, _STRINGS = 'bytes', 'str', 'strings'
@@ -345,14 +398,14 @@ _CRO_TABLES = {
     'export_strings': _STRINGS,
     'export_trie': ExportTrieEntry.from_reader,
     'import_module_table': ImportModuleTableEntry.from_reader,
-    'import_relocations': CRORelocationEntry.from_reader,
+    'import_relocations': ImportRelocationEntry.from_reader,
     'named_import_table': NamedImportTableEntry.from_reader,
     'indexed_import_table': IndexedImportTableEntry.from_reader,
     'anon_import_table': AnonImportTableEntry.from_reader,
     'import_strings': _STRINGS,
     'unk_reloc_base': UnknownRelocationInfo.from_reader,
-    'internal_relocs': CRORelocationEntry.from_reader,
-    'unk_relocs': CRORelocationEntry.from_reader,
+    'internal_relocs': InternalRelocationEntry.from_reader,
+    'unk_relocs': ImportRelocationEntry.from_reader,
 }
 
 
@@ -371,6 +424,11 @@ def _read_table(reader: BinaryReader, info: OffSize, kind) -> OffObject:
             result.append(WritableStr(s))
         return OffObject(info.off, result)
     return OffObject(info.off, [kind(reader) for _ in range(info.size)])
+
+
+#: Bytes in a row of the indexed and offset import tables, and of the relocation tables.
+_IMPORT_ROW = 8
+_RELOCATION_ROW = 12
 
 
 @dataclasses.dataclass
@@ -411,6 +469,49 @@ class CRO:  # pylint: disable=too-many-instance-attributes
 
     def get_data_bytes(self) -> bytes:
         return self.data.obj
+
+    @property
+    def name(self) -> str:
+        """The module's own name, which others import from it by."""
+        return self.module_name.obj.rstrip('\0')
+
+    def segment(self, index: int) -> CTRSectionInfo | None:
+        """A segment table entry; None for an index the table does not have."""
+        table = self.segment_table.obj
+        return table[index] if index < len(table) else None
+
+    def imports(self) -> list[Import]:
+        """Everything the module imports, by name, by index and by offset."""
+        found = [Import(self._uses(e.off), name=e.name.obj)
+                 for e in self.named_import_table.obj]
+        for module in self.import_module_table.obj:
+            name = module.name.obj
+            found += [Import(self._uses(e.off), name, index=e.index)
+                      for e in self._rows(name, self.indexed_import_table, module.indexed)]
+            found += [Import(self._uses(e.off), name, target=e.seg_off)
+                      for e in self._rows(name, self.anon_import_table, module.anon)]
+        return found
+
+    def _rows(self, module: str, table: OffObject, part: OffSize) -> list:
+        """The rows of an import table that belong to one module."""
+        first, odd = divmod(part.off - table.off, _IMPORT_ROW) if part.size else (0, 0)
+        if odd or first < 0 or first + part.size > len(table.obj):
+            raise PipelineError(f"{self.name}: its imports from {module} lie outside "
+                                f"the import table.")
+        return table.obj[first:first + part.size]
+
+    def _uses(self, off: int) -> list[ImportRelocationEntry]:
+        """The run of import relocations that starts at a file offset."""
+        table = self.import_relocations
+        i, odd = divmod(off - table.off, _RELOCATION_ROW)
+        uses = []
+        while not odd and 0 <= i < len(table.obj):
+            uses.append(table.obj[i])
+            if table.obj[i].last:
+                return uses
+            i += 1
+        raise PipelineError(f"{self.name}: an import's relocations at {off:#x} lie outside "
+                            f"the relocation table.")
 
     def _tables(self) -> list[OffObject]:
         return [getattr(self, name) for name in _CRO_TABLES]
